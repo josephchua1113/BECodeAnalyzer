@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""
+Tests for object_analyzer.py. Run them after every change:
+
+    python test_object_analyzer.py
+
+They create small Java repositories in a temporary folder, serve them from a
+stand-in Bitbucket on this computer, run the whole analyzer and check the result.
+
+Your Bitbucket is never contacted. The settings in object_analyzer.py are replaced
+by TEST_SETTINGS in a temporary copy, so your URL and token are not used and the
+result does not depend on your configuration.
+
+To cover a new feature: add Java code to REPOSITORIES and a test_... method below.
+"""
+
+import ast
+import contextlib
+import importlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+SCRIPT = Path(__file__).resolve().with_name("object_analyzer.py")
+TOKEN = "test-token-123"
+
+TEST_SETTINGS = {
+    "BITBUCKET_URL": None,            # filled in when the stand-in server starts
+    "BITBUCKET_TOKEN": TOKEN,
+    "OUTPUT_FILE": None,
+    "WORKING_FOLDER": None,
+    "PARALLEL_REPOS": 3,
+    "PROJECTS": ["PAY", "CRM/core", "CRM/nomaster", "MISSING"],
+    "BRANCH": "master",
+    "DATA_ANNOTATIONS": ["Entity", "Embeddable", "Document"],
+    "DATA_NAME_ENDINGS": ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"],
+    "INCLUDE_RECORDS": True,
+    "INCLUDE_FIELD_AND_ACCESSOR_CLASSES": True,
+    "SIMILARITY_PERCENT": 70,
+    "MIN_SHARED_FIELDS": 3,
+    "LARGE_OBJECT_FIELDS": 8,
+    "SKIP_TESTS": True,
+    "SKIP_GENERATED": True,
+    "IGNORED_LIBRARY_PACKAGES": ["java", "javax", "jakarta", "org.springframework"],
+    "CA_BUNDLE": "",
+    "GIT_TIMEOUT_MINUTES": 5,
+}
+
+# =============================================================================
+# The Java code that is analyzed: {repository: {path: source}}
+# =============================================================================
+
+REPOSITORIES = {
+    "PAY/common": {
+        "src/main/java/com/x/common/BaseDto.java": """
+            package com.x.common;
+            public abstract class BaseDto<K> implements java.io.Serializable {
+                private static final long serialVersionUID = 1L;
+                protected K id;
+                private String createdBy;
+                private String updatedBy;
+                public K getId() { return id; }
+                public void setId(K id) { this.id = id; }
+            }""",
+        # Two children that share fields only through their parent.
+        "src/main/java/com/x/common/RedDto.java":
+            "package com.x.common; public class RedDto extends BaseDto<Long> { private String red; }",
+        "src/main/java/com/x/common/BlueDto.java":
+            "package com.x.common; public class BlueDto extends BaseDto<Long> { private String blue; }",
+    },
+    "PAY/billing": {
+        "src/main/java/com/x/billing/CustomerDto.java": """
+            package com.x.billing;
+            import com.x.common.*;
+            import lombok.Data;
+            @Data
+            public class CustomerDto extends BaseDto<Long> {
+                @NotNull private String email;
+                private String name, phone;
+                private String tags[];
+                private java.lang.String neverUsed;
+            }""",
+        "src/main/java/com/x/billing/Money.java": """
+            package com.x.billing;
+            public record Money(java.math.BigDecimal amount, @Deprecated String currency, String... notes) { }""",
+        "src/main/java/com/x/billing/Plain.java": """
+            package com.x.billing;
+            public class Plain {
+                private boolean isOpen;
+                private String title;
+                public boolean isOpen() { return isOpen; }
+                public void setOpen(boolean open) { isOpen = open; }
+                public String getTitle() { return title; }
+                public static class Inner { public int a; }
+            }""",
+        "src/main/java/com/x/billing/PayRequest.java": """
+            package com.x.billing;
+            public class PayRequest {
+                private int amount;
+                public static class Builder { PayRequest build() { return null; } }
+                public static class LineVo { public int line; }
+            }""",
+        "src/main/java/com/x/billing/BillService.java": """
+            package com.x.billing;
+            import com.y.external.AddressDto;
+            import javax.servlet.http.HttpServletRequest;
+            import java.util.*;
+            import static com.x.billing.PayRequest.*;
+            public class BillService {
+                private final CustomerDto cached = new CustomerDto();
+                private Helper helper;
+                public BillService(Helper helper) { this.helper = helper; }
+                public List<CustomerDto> find(HttpServletRequest http, AddressDto address) {
+                    CustomerDto c = CustomerDto.builder().name("a").build();
+                    Object o = (CustomerDto) c;
+                    if (o instanceof CustomerDto d) { d.getPhone(); }
+                    list.stream().map(CustomerDto::getEmail);
+                    record LocalPair(String left, String right) { }
+                    LocalPair pair = new LocalPair("a", "b");
+                    Runnable run = new Runnable() { public void run() { new Plain.Inner(); } };
+                    return null;
+                }
+                Object pay() { return new PayRequest.Builder().build(); }
+                void line(LineVo line) { }
+                <CustomerDto> void typeVariable(CustomerDto notTheDto) { }
+            }
+            class Helper { void go() { } }""",
+        "src/main/java/com/x/billing/Broken.java":
+            "package com.x.billing; public class Broken { void a( { } CustomerDto x; ",
+        "src/test/java/com/x/billing/FakeDto.java":
+            "package com.x.billing; class FakeDto { int a; }",
+        "src/main/java/com/x/billing/JunitDto.java":
+            "package com.x.billing; import static org.junit.Assert.*; class JunitDto { int a; }",
+        "target/generated-sources/com/x/PathDto.java":
+            "package com.x; class PathDto { int a; }",
+        "src/main/java/com/x/billing/MarkedDto.java":
+            "package com.x.billing; @javax.annotation.Generated(\"tool\") class MarkedDto { int a; }",
+    },
+    "PAY/dup1": {"src/main/java/com/dup/SharedDto.java":
+                 "package com.dup; public class SharedDto { public int a; public String b; public String c; }"},
+    "PAY/dup2": {"src/main/java/com/dup/SharedDto.java":
+                 "package com.dup; public class SharedDto { public int a; public String b; public String c; }"},
+    "PAY/empty": {"README.md": "no Java here"},
+    "CRM/core": {
+        "src/main/java/com/x/crm/CustomerDto.java": """
+            package com.x.crm;
+            public class CustomerDto {
+                private String id; private String email; private String name;
+                private String phone; private String createdBy; private String taxId;
+            }""",
+        "src/main/java/com/x/crm/Customer.java": """
+            package com.x.crm;
+            import jakarta.persistence.*;
+            @Entity public class Customer {
+                Long id; String f1, f2, f3, f4, f5, f6;
+                @OneToMany(targetEntity = Order.class) java.util.List<Order> orders;
+                public boolean isVip() { return true; }
+            }""",
+        "src/main/java/com/x/crm/Order.java":
+            "package com.x.crm; @jakarta.persistence.Entity public class Order { Long id; }",
+        "src/main/java/com/x/crm/Use.java": """
+            package com.x.crm;
+            import com.dup.SharedDto;
+            import com.x.billing.CustomerDto;
+            import static com.x.billing.PayRequest.LineVo;
+            class Use {
+                LineVo line;
+                SharedDto shared;
+                void compare(CustomerDto billing, com.x.crm.CustomerDto crm) { }
+            }""",
+    },
+    "CRM/nomaster": {"A.java": "class ADto { int a; }"},
+}
+
+NOT_SCANNED = ("FakeDto", "JunitDto", "PathDto", "MarkedDto")
+
+
+# =============================================================================
+# Stand-in Bitbucket
+# =============================================================================
+
+class StandInBitbucket(BaseHTTPRequestHandler):
+    git_folder = None
+    requests_seen = []
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, code, body=b"", headers=()):
+        self.send_response(code)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, code, value):
+        self.send(code, json.dumps(value).encode(), [("Content-Type", "application/json")])
+
+    def describe(self, project, slug):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        return {"slug": slug, "project": {"key": project}, "links": {
+            "clone": [{"name": "ssh", "href": f"ssh://git@localhost/{project}/{slug}.git"},
+                      {"name": "http", "href": f"{base}/scm/{project}/{slug}.git"}],
+            "self": [{"href": f"{base}/projects/{project}/repos/{slug}/browse"}]}}
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        parts = url.path.strip("/").split("/")
+        self.requests_seen.append((self.command, url.path, url.query))
+        if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+            self.send(401, headers=[("WWW-Authenticate", "Basic")])
+        elif parts[0] == "scm":
+            self.serve_git(url, parts)
+        elif parts[4] == "MOVED":
+            self.send(302, headers=[("Location", "/rest/api/1.0/projects/PAY/repos")])
+        else:
+            self.serve_api(parts, parse_qs(url.query))
+
+    do_POST = do_GET
+
+    def serve_api(self, parts, query):
+        project = parts[4]
+        slugs = sorted(name.split("/")[1] for name in REPOSITORIES if name.startswith(project + "/"))
+        if not slugs or (len(parts) > 6 and parts[6] not in slugs):
+            self.send_json(404, {})
+        elif len(parts) > 6:
+            self.send_json(200, self.describe(project, parts[6]))
+        else:                                   # pages of 2, to test paging
+            start = int(query["start"][0])
+            last = start + 2 >= len(slugs)
+            self.send_json(200, {"values": [self.describe(project, s) for s in slugs[start:start + 2]],
+                                 "isLastPage": last, "nextPageStart": None if last else start + 2})
+
+    def serve_git(self, url, parts):
+        if self.headers.get("Transfer-Encoding") == "chunked":
+            body = b""
+            while size := int(self.rfile.readline(), 16):
+                body += self.rfile.read(size)
+                self.rfile.readline()
+            self.rfile.readline()
+        else:
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        environment = dict(
+            os.environ, GIT_PROJECT_ROOT=str(self.git_folder), GIT_HTTP_EXPORT_ALL="1",
+            PATH_INFO="/" + "/".join(parts[1:]), QUERY_STRING=url.query, REQUEST_METHOD=self.command,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""), CONTENT_LENGTH=str(len(body)),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""))
+        answer = subprocess.run(["git", "http-backend"], input=body, env=environment,
+                                capture_output=True).stdout
+        head, _, content = answer.partition(b"\r\n\r\n")
+        headers = [line.split(": ", 1) for line in head.decode().split("\r\n") if ": " in line]
+        code = next((int(value.split()[0]) for name, value in headers if name == "Status"), 200)
+        self.send(code, content, [pair for pair in headers if pair[0] != "Status"])
+
+
+# =============================================================================
+# Prepare once: repositories, server, one full run
+# =============================================================================
+
+analyzer = None                       # the copy of object_analyzer with TEST_SETTINGS
+server = None
+temporary = None
+folder = None
+result = {}                           # the JSON output of the full run
+console = ""
+
+
+def create_repositories(source_folder, git_folder):
+    environment = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                       GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@localhost",
+                       GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@localhost")
+
+    def git(*arguments):
+        subprocess.run(["git", *map(str, arguments)], env=environment, check=True, capture_output=True)
+
+    for name, files in REPOSITORIES.items():
+        place = source_folder / name
+        for path, text in files.items():
+            (place / path).parent.mkdir(parents=True, exist_ok=True)
+            (place / path).write_text(text)
+        git("init", "-b", "main" if name.endswith("nomaster") else "master", place)
+        git("-C", place, "add", "-A", "-f")
+        git("-C", place, "commit", "-m", "test")
+        (git_folder / name).parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "--bare", place, git_folder / f"{name}.git")
+
+
+def load_analyzer(settings, into):
+    """Import a copy of object_analyzer.py whose settings are replaced. The real
+    values, including the token, are removed from the copy."""
+    source = SCRIPT.read_text(encoding="utf-8")
+    lines, first, found = source.splitlines(), None, set()
+    for node in ast.parse(source).body:
+        names = [t.id for t in getattr(node, "targets", []) if isinstance(t, ast.Name)]
+        if names and names[0] in settings:
+            found.add(names[0])
+            first = node.lineno - 1 if first is None else first
+            for number in range(node.lineno - 1, node.end_lineno):
+                lines[number] = ""
+    missing = settings.keys() - found
+    if missing:
+        raise AssertionError(f"Settings not found in {SCRIPT.name}: {', '.join(sorted(missing))}. "
+                             "Update TEST_SETTINGS if they were renamed or removed.")
+    lines[first] = "; ".join(f"{name} = {value!r}" for name, value in settings.items())
+    into.mkdir()
+    (into / "object_analyzer.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    sys.path.insert(0, str(into))     # the analyzer's worker processes use this path too
+    sys.modules.pop("object_analyzer", None)
+    return importlib.import_module("object_analyzer")
+
+
+def setUpModule():
+    global analyzer, server, temporary, folder, console
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"
+    temporary = tempfile.TemporaryDirectory(prefix="object-analyzer-test-", ignore_cleanup_errors=True)
+    unittest.addModuleCleanup(temporary.cleanup)
+    folder = Path(temporary.name)
+    create_repositories(folder / "source", folder / "git")
+    StandInBitbucket.git_folder = folder / "git"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StandInBitbucket)
+    unittest.addModuleCleanup(server.server_close)
+    unittest.addModuleCleanup(server.shutdown)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    analyzer = load_analyzer({
+        **TEST_SETTINGS, "BITBUCKET_URL": f"http://127.0.0.1:{server.server_port}",
+        "OUTPUT_FILE": str(folder / "out" / "result.xlsx"),
+        "WORKING_FOLDER": str(folder / "work")}, folder / "script")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            analyzer.main()
+    except BaseException:
+        print(output.getvalue())
+        raise
+    console = output.getvalue()
+    result.update(json.loads((folder / "out" / "result.json").read_text(encoding="utf-8")))
+
+
+def rows(sheet, **wanted):
+    """Rows of a sheet whose columns have these values. '_' in a name is a space."""
+    wanted = {name.replace("_", " "): value for name, value in wanted.items()}
+    return [row for row in result[sheet] if all(row[name] == value for name, value in wanted.items())]
+
+
+class AnalyzerTest(unittest.TestCase):
+    maxDiff = None
+
+    def one(self, sheet, repo=None, **wanted):
+        found = [row for row in rows(sheet, **wanted) if repo in (None, row.get("Project/Repo"))]
+        self.assertEqual(len(found), 1, f"{sheet} rows for {repo} {wanted}")
+        return found[0]
+
+    def uses(self, name, defined_in):
+        return {(row["Class.function"], row["Used as"])
+                for row in rows("Usage", Object=name, Defined_in=defined_in)}
+
+
+# =============================================================================
+# The tests
+# =============================================================================
+
+class FindingObjects(AnalyzerTest):
+    def test_exactly_the_expected_objects_are_listed(self):
+        self.assertEqual(sorted((row["Object"], row["Project/Repo"]) for row in result["Objects"]), sorted([
+            ("BaseDto", "PAY/common"), ("RedDto", "PAY/common"), ("BlueDto", "PAY/common"),
+            ("CustomerDto", "PAY/billing"), ("Money", "PAY/billing"), ("Plain", "PAY/billing"),
+            ("Plain.Inner", "PAY/billing"), ("PayRequest", "PAY/billing"),
+            ("PayRequest.LineVo", "PAY/billing"), ("BillService.LocalPair", "PAY/billing"),
+            ("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2"), ("CustomerDto", "CRM/core"),
+            ("Customer", "CRM/core"), ("Order", "CRM/core"), ("AddressDto", "-")]))
+
+    def test_matched_rules(self):
+        self.assertEqual(self.one("Objects", Object="Order")["Matched rule"],
+                         "@Entity (jakarta.persistence.Entity); Only fields and getters/setters")
+        self.assertEqual(self.one("Objects", Object="Customer")["Matched rule"], "@Entity")
+        self.assertEqual(self.one("Objects", Object="Money")["Matched rule"], "Java record")
+        self.assertEqual(self.one("Objects", Object="Plain")["Matched rule"],
+                         "Only fields and getters/setters")
+        self.assertEqual(self.one("Objects", Object="PayRequest")["Matched rule"],
+                         "Name ends with Request")
+
+    def test_location_and_link(self):
+        row = self.one("Objects", "CRM/core", Object="CustomerDto")
+        self.assertEqual(row["File:line"], "src/main/java/com/x/crm/CustomerDto.java:3")
+
+    def test_object_without_source_is_a_dash_with_its_location(self):
+        row = self.one("Objects", Object="AddressDto")
+        self.assertEqual((row["Kind"], row["Project/Repo"], row["Package"]), ("-", "-", "com.y.external"))
+        self.assertIn("Used at PAY/billing src/main/java/com/x/billing/BillService.java:11", row["File:line"])
+
+    def test_tests_and_generated_code_are_skipped(self):
+        for name in NOT_SCANNED:
+            self.assertEqual(rows("Objects", Object=name), [], name)
+        log = self.one("Scan log", "PAY/billing")
+        self.assertEqual((log["Tests skipped"], log["Generated skipped"]), (2, 2))
+
+
+class ReadingFields(AnalyzerTest):
+    def fields(self, name, repo):
+        return {row["Field"]: (row["Type"], row["Declared or inherited"])
+                for row in rows("Fields", Object=name) if row["Project/Repo"] == repo}
+
+    def test_declared_and_inherited_fields(self):
+        inherited = "Inherited from BaseDto [PAY/common]"
+        self.assertEqual(self.fields("CustomerDto", "PAY/billing"), {
+            "email": ("String", "Declared"), "name": ("String", "Declared"),
+            "phone": ("String", "Declared"), "tags": ("String[]", "Declared"),
+            "neverUsed": ("java.lang.String", "Declared"),
+            "id": ("Long", inherited),                 # K in BaseDto<K>, Long in BaseDto<Long>
+            "createdBy": ("String", inherited), "updatedBy": ("String", inherited)})
+
+    def test_record_components(self):
+        self.assertEqual({name: value[0] for name, value in self.fields("Money", "PAY/billing").items()},
+                         {"amount": "java.math.BigDecimal", "currency": "String", "notes": "String..."})
+
+    def test_annotations(self):
+        self.assertEqual(self.one("Fields", Object="CustomerDto", Field="email",
+                                  repo="PAY/billing")["Annotations"], "@NotNull")
+
+    def test_static_fields_are_shown_but_not_counted(self):
+        self.assertIn("serialVersionUID", self.fields("BaseDto", "PAY/common"))
+        self.assertEqual(self.one("Objects", Object="BaseDto")["Fields"], 3)
+
+    def test_inheritance_across_repositories(self):
+        row = self.one("Objects", "PAY/billing", Object="CustomerDto")
+        self.assertEqual(row["Inheritance"], "BaseDto<Long> [PAY/common]")
+        self.assertEqual((row["Fields"], row["Inherited fields"]), (8, 3))
+
+
+class FindingUsage(AnalyzerTest):
+    def test_every_kind_of_use(self):
+        self.assertEqual(self.uses("CustomerDto", "PAY/billing"), {
+            ("BillService.cached (field)", "Field"), ("BillService.cached (field)", "Created with new"),
+            ("BillService.find", "Return type"), ("BillService.find", "Local variable"),
+            ("BillService.find", "Static call"), ("BillService.find", "Cast"),
+            ("BillService.find", "instanceof"), ("BillService.find", "Method reference"),
+            ("Broken.x (field)", "Field"), ("Use.compare", "Parameter")})
+
+    def test_same_name_is_resolved_by_import_and_full_name(self):
+        self.assertEqual(self.uses("CustomerDto", "CRM/core"), {("Use.compare", "Parameter")})
+        row = self.one("Objects", "CRM/core", Object="CustomerDto")
+        self.assertEqual((row["Used in functions"], row["Used elsewhere"]), (1, 0))
+
+    def test_builder_counts_as_use_of_its_object(self):
+        self.assertEqual(self.uses("PayRequest", "PAY/billing"), {("BillService.pay", "Created with new")})
+
+    def test_static_import_of_nested_class(self):
+        self.assertEqual(self.uses("PayRequest.LineVo", "PAY/billing"), {
+            ("BillService.line", "Parameter"),        # import static ...PayRequest.*
+            ("Use.line (field)", "Field")})           # import static ...PayRequest.LineVo
+
+    def test_local_record_and_anonymous_class(self):
+        self.assertEqual(self.uses("BillService.LocalPair", "PAY/billing"),
+                         {("BillService.find", "Local variable"), ("BillService.find", "Created with new")})
+        self.assertEqual(self.uses("Plain.Inner", "PAY/billing"), {("BillService.find", "Created with new")})
+
+    def test_type_variable_is_not_a_use(self):
+        self.assertEqual([row for row in result["Usage"] if "typeVariable" in row["Class.function"]], [])
+
+    def test_two_possible_sources_are_unclear_and_not_guessed(self):
+        self.assertEqual(self.uses("SharedDto", "Several sources: PAY/dup1, PAY/dup2"),
+                         {("Use.shared (field)", "Field")})
+        for repo in ("PAY/dup1", "PAY/dup2"):
+            row = self.one("Objects", repo, Object="SharedDto")
+            self.assertEqual((row["Used in functions"], row["Used elsewhere"], row["Unclear uses"]), (0, 0, 1))
+
+
+class ComparingObjects(AnalyzerTest):
+    def test_exactly_the_expected_pairs_are_flagged(self):
+        # RedDto and BlueDto share fields only through BaseDto, so they are not flagged.
+        self.assertEqual(sorted((row["Object A"], row["Repo A"], row["Object B"], row["Repo B"],
+                                 row["Why flagged"]) for row in result["Compare"]), [
+            ("CustomerDto", "CRM/core", "CustomerDto", "PAY/billing", "Same name"),
+            ("SharedDto", "PAY/dup1", "SharedDto", "PAY/dup2", "Same name + Similar fields")])
+
+    def test_compare_details(self):
+        row = self.one("Compare", Object_A="CustomerDto")
+        self.assertEqual(row["Shared field names"], "createdBy, email, id, name, phone")
+        self.assertEqual(row["Only in A"], "taxId")
+        self.assertEqual(row["Only in B"], "neverUsed, tags, updatedBy")
+        self.assertEqual(row["Type conflicts"], "id: String vs Long")
+        self.assertAlmostEqual(row["Overlap"], 5 / 9)
+
+    def test_groups(self):
+        groups = {}
+        for row in result["Objects"]:
+            if row["Group"]:
+                groups.setdefault(row["Group"], set()).add((row["Object"], row["Project/Repo"]))
+        self.assertEqual(sorted(map(sorted, groups.values())), [
+            [("CustomerDto", "CRM/core"), ("CustomerDto", "PAY/billing")],
+            [("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2")]])
+
+    def test_fast_pair_search_finds_the_same_as_comparing_everything(self):
+        names = "abcdefgh"
+        objects = [type("Item", (), {"fields": dict.fromkeys(
+            n for bit, n in enumerate(names) if number >> bit & 1)})() for number in range(1, 256)]
+        found = set(analyzer.candidate_pairs(objects, 0.7))
+        for i, a in enumerate(objects):
+            for j in range(i + 1, len(objects)):
+                x, y = a.fields.keys(), objects[j].fields.keys()
+                if len(x & y) >= 3 and len(x & y) / len(x | y) >= 0.7:
+                    self.assertIn((i, j), found)
+
+
+class Findings(AnalyzerTest):
+    def found(self, finding):
+        return {(row["Object"], row["Project/Repo"]) for row in rows("Findings", Finding=finding)}
+
+    def test_findings(self):
+        self.assertEqual(self.found("Exact duplicate"), {("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2")})
+        self.assertEqual(self.found("Same name, different fields"),
+                         {("CustomerDto", "PAY/billing"), ("CustomerDto", "CRM/core")})
+        self.assertEqual(self.found("No usage found"), {
+            ("Money", "PAY/billing"), ("Plain", "PAY/billing"), ("Customer", "CRM/core"),
+            ("RedDto", "PAY/common"), ("BlueDto", "PAY/common")})
+        self.assertEqual(self.found("Large object"),
+                         {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing")})
+
+    def test_unused_fields(self):
+        details = [row["Detail"].split(":")[0] for row in rows(
+            "Findings", Finding="Field not used outside its file", Object="CustomerDto")
+            if row["Project/Repo"] == "PAY/billing"]
+        self.assertEqual(sorted(details), ["neverUsed", "tags"])     # email, name, phone are used
+
+
+class RunningTheQueue(AnalyzerTest):
+    def test_scan_log_shows_every_repository(self):
+        self.assertEqual({row["Project/Repo"]: row["Status"] for row in result["Scan log"]}, {
+            "PAY/common": "Scanned", "PAY/billing": "Scanned", "PAY/dup1": "Scanned",
+            "PAY/dup2": "Scanned", "PAY/empty": "Scanned", "CRM/core": "Scanned",
+            "CRM/nomaster": "Failed", "MISSING": "Failed"})
+        self.assertIn("master not found", self.one("Scan log", "CRM/nomaster")["Detail"])
+        self.assertIn("404", self.one("Scan log", "MISSING")["Detail"])
+
+    def test_syntax_errors_are_reported(self):
+        self.assertEqual(self.one("Scan log", "PAY/billing")["Syntax error files"],
+                         ["src/main/java/com/x/billing/Broken.java"])
+
+    def test_checkout_is_deleted_before_the_next_repository(self):
+        place = folder / "one-repository"
+        place.mkdir()
+        repo = analyzer.Bitbucket().repositories("PAY/billing")[0]
+        done = analyzer.process_repository(repo, 1, place, threading.Event())
+        self.assertEqual(done["status"], "Scanned")
+        self.assertEqual([path.name for path in place.iterdir()], ["index-1.gz"])
+
+    def test_nothing_is_left_in_the_working_folder(self):
+        self.assertEqual(list((folder / "work").iterdir()), [])
+
+    def test_token_is_not_in_the_output(self):
+        self.assertNotIn(TOKEN, console)
+        self.assertNotIn(TOKEN, json.dumps(result))
+
+    def test_bitbucket_is_only_read(self):
+        for method, path, query in StandInBitbucket.requests_seen:
+            self.assertTrue(method == "GET" or path.endswith("/git-upload-pack"), (method, path))
+            self.assertNotIn("receive-pack", path + query)
+
+    def test_redirects_are_not_followed(self):
+        with self.assertRaisesRegex(analyzer.AnalyzerError, "redirected"):
+            analyzer.Bitbucket().repositories("MOVED")
+
+    def test_missing_configuration_is_refused(self):
+        original = analyzer.BITBUCKET_TOKEN
+        self.addCleanup(setattr, analyzer, "BITBUCKET_TOKEN", original)
+        analyzer.BITBUCKET_TOKEN = "PUT-YOUR-TOKEN-HERE"
+        with self.assertRaisesRegex(analyzer.AnalyzerError, "BITBUCKET_TOKEN"):
+            analyzer.check_configuration()
+
+
+class WritingExcel(AnalyzerTest):
+    @classmethod
+    def setUpClass(cls):
+        from openpyxl import load_workbook
+        cls.book = load_workbook(folder / "out" / "result.xlsx")
+
+    def test_excel_has_the_same_rows_as_the_json(self):
+        self.assertEqual(self.book.sheetnames, list(analyzer.SHEETS))
+        for sheet in self.book:
+            header, *body = sheet.iter_rows(values_only=True)
+            expected = [[row[name] for name in header] for row in result[sheet.title]]
+            blank = lambda table: [["" if value is None else value for value in row] for row in table]
+            self.assertEqual(blank(body), blank(expected), sheet.title)
+
+    def test_similar_objects_are_highlighted(self):
+        for row in self.book["Objects"].iter_rows(min_row=2):
+            self.assertEqual(row[1].fill.fill_type == "solid", row[0].value is not None, row[1].value)
+
+    def test_locations_link_to_bitbucket(self):
+        cells = next(row for row in self.book["Objects"].iter_rows(min_row=2)
+                     if (row[1].value, row[4].value) == ("Order", "CRM/core"))
+        self.assertRegex(cells[-1].hyperlink.target,
+                         r"/projects/CRM/repos/core/browse/src/main/java/com/x/crm/Order\.java\?at=\w{40}#1$")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

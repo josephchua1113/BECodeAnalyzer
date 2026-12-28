@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""
+Java data object analyzer for self-hosted Bitbucket (Server / Data Center).
+
+For every repository in PROJECTS it checks out the master branch, reads the Java
+source, saves a small index, deletes the checkout and moves to the next one.
+When all repositories are done, the indexes are linked together and written to
+one Excel workbook plus a JSON file with the same data.
+
+It only reads. Nothing is pushed or changed in Bitbucket, and the only server it
+contacts is BITBUCKET_URL (and the clone address that server returns).
+
+Setup:  Python 3.10+, git 2.31+
+        pip install tree-sitter tree-sitter-java openpyxl
+Run:    python object_analyzer.py
+"""
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+BITBUCKET_URL = "https://bitbucket.example.com"   # base address, no /projects/...
+BITBUCKET_TOKEN = "PUT-YOUR-TOKEN-HERE"           # HTTP access token, read permission
+
+OUTPUT_FILE = "data_objects.xlsx"                 # a .json copy is saved beside it
+WORKING_FOLDER = "work"                           # temporary checkouts go here
+
+PARALLEL_REPOS = 4                                # repositories processed at once
+
+# "PROJ"       scans every repository in the project
+# "PROJ/repo"  scans only that repository
+PROJECTS = [
+    "PROJ",
+    # "OTHER/some-repo",
+]
+
+BRANCH = "master"
+
+# --- How a data object is recognized (classes and records only) --------------
+DATA_ANNOTATIONS = ["Entity", "Embeddable", "Document"]
+DATA_NAME_ENDINGS = ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"]
+INCLUDE_RECORDS = True
+INCLUDE_FIELD_AND_ACCESSOR_CLASSES = True         # only fields + getters/setters
+
+# --- When two objects are flagged as similar ---------------------------------
+SIMILARITY_PERCENT = 70     # shared field names / all field names of both objects
+MIN_SHARED_FIELDS = 3       # fewer shared fields than this is not flagged
+LARGE_OBJECT_FIELDS = 30    # objects with at least this many fields are reported
+
+# --- What to leave out -------------------------------------------------------
+SKIP_TESTS = True
+SKIP_GENERATED = True
+# Classes from these packages are not listed when their source is not found.
+IGNORED_LIBRARY_PACKAGES = ["java", "javax", "jakarta", "org.springframework"]
+
+# --- Connection --------------------------------------------------------------
+CA_BUNDLE = ""              # path to a .pem file if Bitbucket uses an internal CA
+GIT_TIMEOUT_MINUTES = 60    # per git command
+
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+import collections
+import gzip
+import json
+import math
+import multiprocessing
+import os
+import re
+import shutil
+import ssl
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import tree_sitter_java
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from tree_sitter import Language, Parser
+except ImportError as error:
+    sys.exit(f"Missing package: {error.name}\n"
+             "Run: pip install tree-sitter tree-sitter-java openpyxl")
+
+NOT_FOUND = "-"
+
+
+class AnalyzerError(Exception):
+    """An expected problem with a message that is fit to show the user."""
+
+
+_print_lock = threading.Lock()
+
+
+def log(message):
+    with _print_lock:
+        print(f"{datetime.now():%H:%M:%S}  {message}", flush=True)
+
+
+# =============================================================================
+# 1. BITBUCKET: find the repositories
+# =============================================================================
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects, so the token cannot be sent to another server."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Bitbucket:
+    def __init__(self):
+        self.base = BITBUCKET_URL.rstrip("/")
+        context = ssl.create_default_context(cafile=CA_BUNDLE or None)
+        self.opener = urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPSHandler(context=context))
+
+    def get(self, path, **query):
+        url = f"{self.base}/rest/api/1.0{path}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        request = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {BITBUCKET_TOKEN}",
+            "Accept": "application/json"})
+        for attempt in range(4):
+            try:
+                with self.opener.open(request, timeout=60) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                if error.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                reasons = {401: "token was rejected", 403: "token has no access",
+                           404: "not found, or token has no access"}
+                reason = reasons.get(error.code, error.reason)
+                if 300 <= error.code < 400:
+                    reason = f"redirected to {error.headers.get('Location')}; check BITBUCKET_URL"
+                raise AnalyzerError(f"Bitbucket HTTP {error.code}: {reason}") from None
+            except json.JSONDecodeError:
+                raise AnalyzerError("Bitbucket did not answer with JSON; check BITBUCKET_URL") from None
+            except OSError as error:
+                if attempt < 3:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise AnalyzerError(f"Cannot reach Bitbucket: {error}") from None
+
+    def repositories(self, entry):
+        """All repositories for one PROJECTS entry."""
+        project, _, slug = entry.strip().strip("/").partition("/")
+        path = f"/projects/{urllib.parse.quote(project, safe='~')}/repos"
+        if slug:
+            return [self._repository(self.get(f"{path}/{urllib.parse.quote(slug)}"))]
+        found, start = [], 0
+        while True:
+            page = self.get(path, start=start, limit=100)
+            found += [self._repository(item) for item in page["values"]]
+            if page.get("isLastPage", True):
+                return found
+            start = page["nextPageStart"]
+
+    @staticmethod
+    def _repository(item):
+        links = item.get("links", {})
+        clone = [link["href"] for link in links.get("clone", [])
+                 if link["href"].startswith(("http://", "https://"))]
+        browse = [link["href"] for link in links.get("self", [])]
+        key = item["project"]["key"]
+        return {"id": f"{key}/{item['slug']}", "project": key, "slug": item["slug"],
+                "clone": clone[0] if clone else None,
+                "browse": browse[0] if browse else None}
+
+
+# =============================================================================
+# 2. GIT: check out and delete
+# =============================================================================
+
+def git_environment(clone_url):
+    """Pass the token through the environment, so it is not visible in the
+    process list and is not written to the checkout's config."""
+    parts = urllib.parse.urlsplit(clone_url)
+    settings = [
+        (f"http.{parts.scheme}://{parts.netloc}/.extraHeader",
+         f"Authorization: Bearer {BITBUCKET_TOKEN}"),
+        ("credential.helper", ""),
+        ("core.longpaths", "true"),
+        ("core.symlinks", "false"),
+        ("core.autocrlf", "false"),
+    ]
+    if CA_BUNDLE:
+        settings.append(("http.sslCAInfo", str(Path(CA_BUNDLE).resolve())))
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never",
+               GIT_LFS_SKIP_SMUDGE="1", LC_ALL="C")
+    offset = int(env.get("GIT_CONFIG_COUNT") or 0)
+    for index, (key, value) in enumerate(settings, offset):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    env["GIT_CONFIG_COUNT"] = str(offset + len(settings))
+    return env
+
+
+def git(arguments, env):
+    try:
+        done = subprocess.run(["git", *arguments], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=GIT_TIMEOUT_MINUTES * 60)
+    except subprocess.TimeoutExpired:
+        raise AnalyzerError(f"git took longer than {GIT_TIMEOUT_MINUTES} minutes") from None
+    if done.returncode:
+        text = done.stderr.decode("utf-8", "replace").replace(BITBUCKET_TOKEN, "***")
+        lines = [line.strip() for line in text.splitlines()
+                 if line.strip() and not line.startswith("Cloning into")]
+        raise AnalyzerError("git: " + (" | ".join(lines[-3:]) or f"exit code {done.returncode}"))
+    return done.stdout
+
+
+def check_out(repo, folder):
+    """Check out the Java files of BRANCH. Returns (commit, java file paths)."""
+    if not repo["clone"]:
+        raise AnalyzerError("Bitbucket returned no HTTP clone address for this repository")
+    env = git_environment(repo["clone"])
+    git(["clone", "--quiet", "--depth", "1", "--single-branch", "--no-tags", "--no-checkout",
+         "--branch", BRANCH, "--", repo["clone"], str(folder)], env)
+    commit = git(["-C", str(folder), "rev-parse", "HEAD"], env).decode().strip()
+    java_files = []
+    for entry in git(["-C", str(folder), "ls-tree", "-r", "-z", "HEAD"], env).split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        if meta.startswith(b"100") and path.endswith(b".java"):   # regular files only
+            java_files.append(path.decode("utf-8", "surrogateescape"))
+    if java_files:
+        git(["-C", str(folder), "checkout", "--quiet", "HEAD", "--", "*.java"], env)
+    return commit, java_files
+
+
+def delete_folder(folder):
+    """Delete a folder, including the read-only files git creates on Windows."""
+    def make_writable_and_retry(function, path, _):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    option = "onexc" if sys.version_info >= (3, 12) else "onerror"
+    for attempt in range(5):
+        if not os.path.lexists(folder):
+            return True
+        try:
+            shutil.rmtree(folder, **{option: make_writable_and_retry})
+            return True
+        except OSError:
+            time.sleep(1 + attempt)
+    return not os.path.lexists(folder)
+
+
+# =============================================================================
+# 3. JAVA: read one repository into an index
+# =============================================================================
+
+TYPE_DECLARATIONS = {
+    "class_declaration": "class", "record_declaration": "record",
+    "interface_declaration": "interface", "enum_declaration": "enum",
+    "annotation_type_declaration": "annotation"}
+
+# What a type is being used as, by the syntax node that has it as its "type".
+USED_AS = {
+    "method_declaration": "Return type",
+    "annotation_type_element_declaration": "Return type",
+    "field_declaration": "Field", "constant_declaration": "Field",
+    "formal_parameter": "Parameter", "spread_parameter": "Parameter",
+    "local_variable_declaration": "Local variable",
+    "enhanced_for_statement": "Local variable", "resource": "Local variable",
+    "object_creation_expression": "Created with new",
+    "array_creation_expression": "Array created",
+    "cast_expression": "Cast"}
+
+# Nodes where every type inside is used the same way.
+USED_AS_INSIDE = {
+    "superclass": "Extends", "super_interfaces": "Implements",
+    "extends_interfaces": "Extends", "permits": "Permits",
+    "instanceof_expression": "instanceof", "type_pattern": "Pattern",
+    "record_pattern": "Pattern", "class_literal": "Class literal",
+    "catch_type": "Catch", "throws": "Throws", "type_bound": "Type bound",
+    "method_reference": "Method reference"}
+
+LOMBOK_ACCESSORS = {"Data", "Value", "Getter", "Setter"}
+OBJECT_METHODS = {"equals", "hashCode", "toString", "canEqual"}
+TEST_IMPORT = re.compile(r"(org\.junit|junit\.framework|org\.testng)(\.|$)")
+
+
+def text_of(node):
+    return node.text.decode("utf-8", "replace")
+
+
+def one_line(node):
+    return " ".join(text_of(node).split())
+
+
+def line_of(node):
+    return node.start_point[0] + 1
+
+
+def children(node, *types):
+    return [child for child in node.named_children if child.type in types]
+
+
+def is_test_path(path):
+    parts = path.lower().split("/")[:-1]
+    for index, part in enumerate(parts[:-1]):
+        if part == "src":
+            if parts[index + 1] == "main":
+                return False
+            if "test" in parts[index + 1]:
+                return True
+    return "test" in parts or "tests" in parts
+
+
+def is_generated_path(path):
+    parts = path.lower().split("/")[:-1]
+    if any(part.startswith("generated") for part in parts):
+        return True
+    outside_source = parts[:parts.index("src")] if "src" in parts else parts[:1]
+    return "target" in outside_source or "build" in outside_source
+
+
+def modifiers_of(node):
+    """(keywords, [(annotation name, annotation text)])"""
+    keywords, annotations = [], []
+    for block in children(node, "modifiers"):
+        for child in block.children:
+            if child.type in ("marker_annotation", "annotation"):
+                name = text_of(child.child_by_field_name("name"))
+                annotations.append((name, one_line(child)))
+            elif not child.is_extra:
+                keywords.append(text_of(child))
+    return keywords, annotations
+
+
+def type_parameters_of(node):
+    block = node.child_by_field_name("type_parameters")
+    if block is None:
+        block = next(iter(children(node, "type_parameters")), None)
+    if block is None:
+        return []
+    names = []
+    for parameter in children(block, "type_parameter"):
+        name = children(parameter, "type_identifier", "identifier")
+        if name:
+            names.append(text_of(name[0]))
+    return names
+
+
+def field_record(name, type_text, node, keywords, annotations):
+    return {"name": name, "type": type_text, "line": line_of(node), "mods": keywords,
+            "ann": [text for _, text in annotations]}
+
+
+def read_fields(declaration, body):
+    fields = []
+    if declaration.type == "record_declaration":
+        parameters = declaration.child_by_field_name("parameters")
+        for item in children(parameters, "formal_parameter", "spread_parameter"):
+            keywords, annotations = modifiers_of(item)
+            name = item.child_by_field_name("name")
+            type_node = item.child_by_field_name("type")
+            suffix = ""
+            if item.type == "spread_parameter":
+                name = children(item, "variable_declarator")[0].child_by_field_name("name")
+                type_node = next(c for c in item.named_children if c.type != "modifiers")
+                suffix = "..."
+            fields.append(field_record(text_of(name), one_line(type_node) + suffix, item,
+                                       ["component", *keywords], annotations))
+    for item in children(body, "field_declaration"):
+        keywords, annotations = modifiers_of(item)
+        type_text = one_line(item.child_by_field_name("type"))
+        for declarator in item.children_by_field_name("declarator"):
+            dimensions = declarator.child_by_field_name("dimensions")
+            fields.append(field_record(
+                text_of(declarator.child_by_field_name("name")),
+                type_text + (one_line(dimensions) if dimensions else ""),
+                declarator, keywords, annotations))
+    return fields
+
+
+def bean_methods(field_name):
+    """Method names that read or write a field by the JavaBean / Lombok conventions."""
+    stems = {field_name, field_name[:1].upper() + field_name[1:]}
+    if re.match(r"is[A-Z]", field_name):
+        stems.add(field_name[2:])
+    return {prefix + stem for prefix in ("get", "is", "set", "with") for stem in stems}
+
+
+def accessor_names(field_name):
+    """The above, plus the field itself and record or builder style methods."""
+    return {field_name} | bean_methods(field_name)
+
+
+def only_fields_and_accessors(body, fields, annotations):
+    """True for a class that has instance fields and no behavior besides accessors."""
+    instance = [field for field in fields if "static" not in field["mods"]]
+    if not instance:
+        return False
+    readers, writers = set(), set()
+    for field in instance:
+        for name in bean_methods(field["name"]):
+            if name.startswith(("get", "is")):
+                readers.add(name)
+            elif name.startswith("set"):
+                writers.add(name)
+    has_accessor = any(name.split(".")[-1] in LOMBOK_ACCESSORS for name, _ in annotations)
+    has_accessor |= any("private" not in field["mods"] for field in instance)
+    has_accessor |= any(re.match(r"@(lombok\.)?(Getter|Setter)\b", text)
+                        for field in instance for text in field["ann"])
+    for method in children(body, "method_declaration"):
+        name = text_of(method.child_by_field_name("name"))
+        count = len(children(method.child_by_field_name("parameters"),
+                             "formal_parameter", "spread_parameter"))
+        if (name in readers and count == 0) or (name in writers and count == 1):
+            has_accessor = True
+        elif name not in OBJECT_METHODS:
+            return False
+    return has_accessor
+
+
+def matched_rules(kind, name, body, fields, annotations, imports):
+    """(kind label, rules that matched); no rules means it is not a data object."""
+    if kind not in ("class", "record"):
+        return None, []
+    labels, rules = [], []
+    for annotation, _ in annotations:
+        simple = annotation.split(".")[-1]
+        if simple in DATA_ANNOTATIONS:
+            labels.append(simple)
+            origin = annotation if "." in annotation else imports.get(simple)
+            rules.append(f"@{simple}" + (f" ({origin})" if origin else ""))
+    if kind == "record" and INCLUDE_RECORDS:
+        rules.append("Java record")
+    ending = next((e for e in DATA_NAME_ENDINGS if name.endswith(e)), None)
+    if ending:
+        labels.append(ending.upper() if len(ending) <= 3 else ending)
+        rules.append(f"Name ends with {ending}")
+    if kind == "record":
+        labels.append("Record")
+    elif INCLUDE_FIELD_AND_ACCESSOR_CLASSES and only_fields_and_accessors(body, fields, annotations):
+        labels.append("Fields and accessors")
+        rules.append("Only fields and getters/setters")
+    return (labels[0] if labels else None), rules
+
+
+def bare_type_name(node):
+    """The dotted name of a type without generics, arrays or annotations."""
+    if node.type == "type_identifier":
+        return text_of(node)
+    if node.type == "scoped_type_identifier":
+        return ".".join(filter(None, (bare_type_name(c) for c in node.named_children)))
+    if node.type in ("generic_type", "annotated_type", "array_type"):
+        for child in node.named_children:
+            name = bare_type_name(child)
+            if name:
+                return name
+    return ""
+
+
+def dotted_expression(node):
+    """'a.b.C' if the expression is only names and dots, else None."""
+    if node.type == "identifier":
+        return text_of(node)
+    if node.type == "field_access":
+        left = dotted_expression(node.child_by_field_name("object"))
+        right = node.child_by_field_name("field")
+        if left and right is not None and right.type == "identifier":
+            return f"{left}.{text_of(right)}"
+    return None
+
+
+# Where the walk currently is. "place" is (label, line, is_function).
+Context = collections.namedtuple("Context", "scope owner place used_as written type_vars")
+
+
+def read_java_file(source, tree):
+    """Everything the linking step needs from one file."""
+    root = tree.root_node
+    package, imports, static_imports, wildcards = "", {}, {}, []
+    for node in root.named_children:
+        if node.type == "package_declaration":
+            package = "".join(text_of(children(node, "scoped_identifier", "identifier")[0]).split())
+        elif node.type == "import_declaration":
+            names = children(node, "scoped_identifier", "identifier")
+            if not names:
+                continue
+            name = "".join(text_of(names[0]).split())
+            if children(node, "asterisk"):
+                wildcards.append(name)     # a static one also brings in nested classes
+            elif any(child.type == "static" for child in node.children):
+                static_imports[name.split(".")[-1]] = name      # a class, method or constant
+            else:
+                imports[name.split(".")[-1]] = name
+
+    types, references, variables, members = [], [], set(), set()
+
+    def add_reference(name, node, context, is_expression=False):
+        if name.split(".")[0] in context.type_vars:
+            return
+        references.append((name, context.scope, context.owner, *context.place,
+                           context.used_as, context.written, line_of(node), is_expression))
+
+    def add_expression(node, context, used_as, written=""):
+        """Record 'Name.something' and return True if the node is only names and dots."""
+        name = dotted_expression(node) if node is not None else None
+        if not name:
+            return False
+        members.update(name.split(".")[1:])
+        add_reference(name, node, context._replace(used_as=used_as, written=written), True)
+        return True
+
+    start = Context(package, "", ("", 0, False), "Referenced", "", frozenset())
+    stack = [(root, start)]
+    while stack:                       # a loop, because generated-style code can nest deeply
+        node, context = stack.pop()
+        kind, handled = node.type, None
+
+        if kind in ("import_declaration", "package_declaration", "line_comment", "block_comment"):
+            continue
+
+        if kind in ("type_identifier", "scoped_type_identifier"):
+            add_reference(bare_type_name(node), node, context)
+            continue
+
+        if kind in TYPE_DECLARATIONS:
+            name = text_of(node.child_by_field_name("name"))
+            type_vars = type_parameters_of(node)
+            full_name = f"{context.scope}.{name}" if context.scope else name
+            owner = f"{context.owner}.{name}" if context.owner else name
+            body = node.child_by_field_name("body")
+            keywords, annotations = modifiers_of(node)
+            fields = read_fields(node, body) if kind in ("class_declaration", "record_declaration") else []
+            label, rules = matched_rules(TYPE_DECLARATIONS[kind], name, body, fields,
+                                         annotations, imports)
+            parent = node.child_by_field_name("superclass")
+            parent = parent.named_children[-1] if parent is not None and parent.named_children else None
+            arguments = []
+            if parent is not None and parent.type == "generic_type":
+                arguments = [one_line(a) for block in children(parent, "type_arguments")
+                             for a in block.named_children]
+            interfaces = node.child_by_field_name("interfaces")
+            types.append({
+                "fqn": full_name, "name": owner, "java": TYPE_DECLARATIONS[kind], "scope": context.scope,
+                "line": line_of(node.child_by_field_name("name")), "label": label, "rules": rules,
+                "extends": bare_type_name(parent) if parent is not None else "",
+                "extends_text": one_line(parent) if parent is not None else "",
+                "extends_args": arguments, "type_vars": type_vars,
+                "implements": one_line(interfaces)[len("implements"):].strip() if interfaces else "",
+                "ann": [text for _, text in annotations], "fields": fields,
+                "nested": bool(context.owner)})
+            context = Context(full_name, owner, ("", line_of(node), False), "Referenced", "",
+                              context.type_vars | set(type_vars))
+
+        elif kind in ("method_declaration", "constructor_declaration",
+                      "compact_constructor_declaration", "static_initializer"):
+            # Methods of an anonymous class are reported under the method that holds it.
+            if not context.place[2]:
+                name = node.child_by_field_name("name")
+                label = text_of(name) if name is not None else "static block"
+                context = context._replace(
+                    place=(label, line_of(name if name is not None else node), True))
+            variables_here = type_parameters_of(node)
+            if variables_here:
+                context = context._replace(type_vars=context.type_vars | set(variables_here))
+
+        elif kind in ("field_declaration", "constant_declaration") and not context.place[2]:
+            names = [text_of(d.child_by_field_name("name"))
+                     for d in node.children_by_field_name("declarator")]
+            context = context._replace(place=(", ".join(names), line_of(node), False))
+
+        elif kind == "method_invocation":
+            members.add(text_of(node.child_by_field_name("name")))
+            target = node.child_by_field_name("object")
+            if add_expression(target, context, "Static call"):
+                handled = target
+        elif kind == "field_access":
+            members.add(text_of(node.child_by_field_name("field")))
+            if add_expression(node, context, "Static access"):
+                continue
+        elif kind == "method_reference":
+            members.add(text_of(node.children[-1]))
+            if add_expression(node.named_children[0], context, "Method reference", one_line(node)[:200]):
+                continue
+        elif kind == "record_pattern":
+            first = node.named_children[0]
+            if first.type == "identifier":
+                add_reference(text_of(first), first, context._replace(used_as="Pattern", written=""))
+        elif kind in ("variable_declarator", "formal_parameter", "catch_formal_parameter",
+                      "enhanced_for_statement", "resource", "instanceof_expression"):
+            name = node.child_by_field_name("name")
+            if name is not None:
+                variables.add(text_of(name))
+        elif kind == "lambda_expression":
+            parameters = node.child_by_field_name("parameters")
+            if parameters is not None and parameters.type == "identifier":
+                variables.add(text_of(parameters))
+        elif kind in ("inferred_parameters", "type_pattern"):
+            variables.update(text_of(c) for c in children(node, "identifier"))
+
+        inside = USED_AS_INSIDE.get(kind)
+        used_as = USED_AS.get(kind)
+        type_node = node.child_by_field_name("type") if used_as else None
+        plain = context._replace(used_as="Referenced", written="") if context.written else context
+        # Local types are scoped to their method, so equal names do not collide.
+        if kind in ("block", "constructor_body") and context.place[2]:
+            marker = f"{context.place[0]}()@{context.place[1]}"
+            if not plain.scope.endswith(marker):
+                plain = plain._replace(scope=f"{plain.scope}.{marker}")
+
+        for child in node.named_children:
+            if child == handled:
+                continue
+            if inside and child.type != "type_list":
+                child_context = context._replace(used_as=inside, written=one_line(child)[:200])
+            elif used_as and (child == type_node or (kind == "spread_parameter"
+                                                     and child.type != "modifiers")):
+                child_context = context._replace(used_as=used_as, written=one_line(child)[:200])
+            elif inside:                       # "implements A, B": one entry each
+                child_context = context._replace(used_as=inside, written="")
+            elif kind == "type_list":
+                child_context = context._replace(written=one_line(child)[:200])
+            elif kind in ("generic_type", "type_arguments", "array_type", "wildcard",
+                          "annotated_type"):
+                child_context = context        # still inside the same written type
+            else:
+                child_context = plain
+            stack.append((child, child_context))
+
+    # A name that is also a variable in this file cannot be proven to be a class.
+    references = [r for r in references
+                  if not (r[-1] and r[0].split(".")[0] in variables)]
+    # Record components are fields of the record.
+    records = {t["fqn"] for t in types if t["java"] == "record"}
+    for index, reference in enumerate(references):
+        if reference[6] == "Parameter" and reference[1] in records and not reference[5]:
+            references[index] = (*reference[:6], "Field", *reference[7:])
+    # Same object, same function, same use: one entry with a count.
+    merged = {}
+    for reference in references:
+        key = (*reference[:8], reference[9])
+        first, count = merged.get(key, (reference[8], 0))
+        merged[key] = (min(first, reference[8]), count + 1)
+    for item in types:
+        if item["rules"]:
+            wanted = {name for field in item["fields"] for name in accessor_names(field["name"])}
+            item["own_members"] = sorted(wanted & members)
+    return {"package": package, "imports": imports,
+            "static_imports": static_imports, "wildcards": wildcards}, types, \
+        [(*key, *value) for key, value in merged.items()], members
+
+
+def index_checkout(folder, list_file, index_file):
+    """Runs in its own process: one crash or memory problem costs one repository."""
+    parser = Parser(Language(tree_sitter_java.language()))
+    paths = json.loads(Path(list_file).read_text())
+    files, member_files = [], collections.Counter()
+    stats = {"java_files": len(paths), "scanned": 0, "tests_skipped": 0, "generated_skipped": 0,
+             "objects": 0, "syntax_errors": [], "unreadable": []}
+    for path in paths:
+        shown = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        if SKIP_TESTS and is_test_path(path):
+            stats["tests_skipped"] += 1
+            continue
+        if SKIP_GENERATED and is_generated_path(path):
+            stats["generated_skipped"] += 1
+            continue
+        try:
+            source = (Path(folder) / path).read_bytes().removeprefix(b"\xef\xbb\xbf")
+        except OSError as error:
+            stats["unreadable"].append(f"{shown} ({error.strerror})")
+            continue
+        tree = parser.parse(source)
+        try:
+            context, types, references, members = read_java_file(source, tree)
+        except (AttributeError, IndexError, StopIteration, TypeError):
+            if not tree.root_node.has_error:
+                raise
+            stats["unreadable"].append(f"{shown} (syntax not understood)")
+            continue
+        imported = [*context["imports"].values(), *context["static_imports"].values(),
+                    *context["wildcards"]]
+        if SKIP_TESTS and any(TEST_IMPORT.match(name) for name in imported):
+            stats["tests_skipped"] += 1
+            continue
+        if SKIP_GENERATED and any(re.match(r"@([\w.]+\.)?Generated\b", text)
+                                  for item in types if not item["nested"] for text in item["ann"]):
+            stats["generated_skipped"] += 1
+            continue
+        stats["scanned"] += 1
+        if tree.root_node.has_error:
+            stats["syntax_errors"].append(shown)
+        stats["objects"] += sum(1 for item in types if item["rules"])
+        member_files.update(members)
+        folder_path = shown.rpartition("/")[0]
+        package_path = context["package"].replace(".", "/")
+        context["root"] = folder_path.removesuffix(package_path) if package_path else folder_path
+        files.append({"path": shown, **context, "types": types, "references": references})
+    with gzip.open(index_file, "wt", encoding="utf-8") as stream:
+        # Two lines, so linking can load the types without the larger references.
+        references = [item.pop("references") for item in files]
+        stream.write(json.dumps({"stats": stats, "files": files, "members": member_files}) + "\n")
+        stream.write(json.dumps(references) + "\n")
+
+
+# =============================================================================
+# 4. QUEUE: check out, index, delete, next
+# =============================================================================
+
+def process_repository(repo, number, run_folder, stop):
+    checkout = run_folder / f"checkout-{number}"
+    list_file = run_folder / f"files-{number}.json"
+    index_file = run_folder / f"index-{number}.gz"
+    result = {"repo": repo["id"], "browse": repo["browse"], "status": "Failed", "commit": "",
+              "detail": "", "index": None, "seconds": 0, "stats": {}}
+    if stop.is_set():
+        result["detail"] = "Stopped before it started"
+        return result
+    began = time.time()
+    try:
+        result["commit"], java_files = check_out(repo, checkout)
+        list_file.write_text(json.dumps(java_files))
+        worker = multiprocessing.get_context("spawn").Process(
+            target=index_checkout, args=(str(checkout), str(list_file), str(index_file)))
+        worker.start()
+        while worker.is_alive():
+            worker.join(1)
+            if stop.is_set():
+                worker.terminate()
+        if worker.exitcode:
+            raise AnalyzerError(f"Reading the Java code stopped with exit code {worker.exitcode}; "
+                                "see the console output")
+        result["status"], result["index"] = "Scanned", index_file
+        if not java_files:
+            result["detail"] = "No Java files"
+    except AnalyzerError as error:
+        result["detail"] = str(error)
+    except Exception as error:            # one repository must not stop the queue
+        result["detail"] = f"{type(error).__name__}: {error}"
+    finally:
+        if not delete_folder(checkout):
+            result["detail"] = f"{result['detail']} Could not delete {checkout}".strip()
+        list_file.unlink(missing_ok=True)
+        result["seconds"] = round(time.time() - began, 1)
+    return result
+
+
+def process_all(repos, run_folder):
+    results, stop = [], threading.Event()
+    pool = ThreadPoolExecutor(max_workers=PARALLEL_REPOS)
+    futures = [pool.submit(process_repository, repo, number, run_folder, stop)
+               for number, repo in enumerate(repos)]
+    try:
+        for done, future in enumerate(as_completed(futures), 1):
+            result = future.result()
+            results.append(result)
+            log(f"[{done}/{len(repos)}] {result['repo']}: {result['status']} "
+                f"in {result['seconds']}s. {result['detail']}".rstrip())
+    except KeyboardInterrupt:
+        log("Stopping...")
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return sorted(results, key=lambda item: item["repo"])
+
+
+# =============================================================================
+# 5. LINK: match names to classes across all repositories
+# =============================================================================
+
+class JavaType:
+    """One class, record, interface or enum found in source."""
+    __slots__ = ("data", "file", "repo", "browse", "commit", "fqn", "functions", "elsewhere",
+                 "ambiguous", "fields", "chain", "group", "similar")
+
+    def __init__(self, data, file, result):
+        self.data, self.file, self.fqn = data, file, data["fqn"]
+        self.repo, self.browse, self.commit = result["repo"], result["browse"], result["commit"]
+        self.functions, self.elsewhere, self.ambiguous = set(), set(), set()
+        self.fields = self.chain = self.group = None
+        self.similar = 0
+
+    name = property(lambda self: self.data["name"])
+    is_data_object = property(lambda self: bool(self.data["rules"]))
+    location = property(lambda self: f"{self.file['path']}:{self.data['line']}")
+
+    @property
+    def link(self):
+        return source_link(self.browse, self.commit, self.file["path"], self.data["line"])
+
+
+def source_link(browse, commit, path, line):
+    if not browse:
+        return None
+    return f"{browse}/{urllib.parse.quote(path)}?at={commit}#{line}"
+
+
+class Linker:
+    """Finds the class a name refers to, following Java's own lookup order."""
+
+    def __init__(self, results):
+        self.types = collections.defaultdict(list)
+        self.members = collections.Counter()
+        self.cache = {}
+        for result in results:
+            if not result["index"]:
+                continue
+            with gzip.open(result["index"], "rt", encoding="utf-8") as stream:
+                index = json.loads(stream.readline())
+            result["stats"] = index["stats"]
+            self.members.update(index["members"])
+            for file in index["files"]:
+                file["repo"] = result["repo"]
+                for data in file.pop("types"):
+                    self.types[data["fqn"]].append(JavaType(data, file, result))
+        self.data_objects = sorted(
+            (item for group in self.types.values() for item in group if item.is_data_object),
+            key=lambda item: (item.name.lower(), item.repo, item.location))
+
+    def nearest(self, fqn, file):
+        """Types with this full name: same source folder first, then same
+        repository, then anywhere. More than one means it is ambiguous."""
+        found = self.types.get(fqn)
+        if not found or len(found) == 1:
+            return found or []
+        same_repo = [item for item in found if item.repo == file["repo"]]
+        same_root = [item for item in same_repo if item.file["root"] == file["root"]]
+        return same_root or same_repo or found
+
+    def resolve(self, name, scope, file):
+        """(matching types, full name if known). No types means no source was found."""
+        key = (file["repo"], file["path"], scope, name)
+        if key not in self.cache:
+            self.cache[key] = self._resolve(name, scope, file)
+        return self.cache[key]
+
+    def _resolve(self, name, scope, file):
+        first, *rest = name.split(".")
+        found, full = self._simple(first, scope, file)
+        if not found and not full and rest:
+            # Not a class in scope, so the name may start with a package.
+            parts = [first, *rest]
+            for end in range(2, len(parts) + 1):
+                found = self.nearest(".".join(parts[:end]), file)
+                if found:
+                    rest = parts[end:]
+                    break
+            else:
+                return [], name
+        if not found:
+            return [], ".".join([full, *rest]) if full else None
+        for part in rest:                       # Outer.Inner
+            inner = self.nearest(f"{found[0].fqn}.{part}", found[0].file)
+            if not inner:
+                break
+            found = inner
+        return found, found[0].fqn
+
+    def _simple(self, name, scope, file):
+        package = file["package"]
+        while scope and scope != package:       # enclosing types, inside out
+            if scope.rpartition(".")[2] == name and self.types.get(scope):
+                return self.nearest(scope, file), scope
+            found = self._member_type(name, scope, file, set())
+            if found:
+                return found, found[0].fqn
+            scope = scope.rpartition(".")[0]
+        if name in file["imports"]:
+            full = file["imports"][name]
+            return self.nearest(full, file), full
+        if name in file["static_imports"]:
+            found = self.nearest(file["static_imports"][name], file)
+            if found:
+                return found, found[0].fqn
+        for prefix in [package, *file["wildcards"]]:
+            found = self.nearest(f"{prefix}.{name}" if prefix else name, file)
+            if found:
+                return found, found[0].fqn
+        return [], None
+
+    def _member_type(self, name, owner, file, seen):
+        """A type nested in owner, or inherited from its superclasses."""
+        found = self.nearest(f"{owner}.{name}", file)
+        if found or owner in seen:
+            return found
+        seen.add(owner)
+        holders = self.nearest(owner, file)
+        if len(holders) != 1 or not holders[0].data["extends"]:
+            return []
+        holder = holders[0]
+        if holder.data["extends"] == name:      # "class X extends name" is not nested in X
+            return []
+        parents, _ = self.resolve(holder.data["extends"], holder.data["scope"], holder.file)
+        if len(parents) != 1:
+            return []
+        return self._member_type(name, parents[0].fqn, parents[0].file, seen)
+
+    def load_fields(self, item, active=frozenset()):
+        """Fill item.fields with declared and inherited instance fields:
+        {name: (field, declaring type, type text)}, and item.chain."""
+        if item.fields is not None:
+            return
+        own = {field["name"]: (field, item, field["type"]) for field in item.data["fields"]
+               if "static" not in field["mods"]}
+        chain = []
+        if item.data["extends"]:
+            parents, _ = self.resolve(item.data["extends"], item.data["scope"], item.file)
+            label = item.data["extends_text"]
+            if len(parents) == 1 and parents[0] is not item and id(parents[0]) not in active:
+                parent = parents[0]
+                self.load_fields(parent, active | {id(item)})
+                chain = [f"{label} [{parent.repo}]", *(parent.chain or [])]
+                variables, arguments = parent.data["type_vars"], item.data["extends_args"]
+                values = dict(zip(variables, arguments)) if len(variables) == len(arguments) else {}
+                for name, (field, origin, text) in (parent.fields or {}).items():
+                    if values:
+                        text = re.sub(r"\w+", lambda m: values.get(m.group(), m.group()), text)
+                    own.setdefault(name, (field, origin, text))
+            elif len(parents) > 1:
+                places = ", ".join(sorted({parent.repo for parent in parents}))
+                chain = [f"{label} [several sources: {places}]"]
+            else:
+                chain = [f"{label} [{NOT_FOUND}]"]
+        item.fields, item.chain = own, chain
+
+    def references(self, results):
+        """Yield every reference, one repository at a time to limit memory."""
+        for result in results:
+            if not result["index"]:
+                continue
+            with gzip.open(result["index"], "rt", encoding="utf-8") as stream:
+                files = json.loads(stream.readline())["files"]
+                per_file = json.loads(stream.readline())
+            for file, references in zip(files, per_file):
+                file["repo"] = result["repo"]
+                for reference in references:
+                    yield result, file, reference
+            self.cache.clear()
+
+
+class MissingObject:
+    """A name that matches the naming rule, but whose source was not found."""
+
+    def __init__(self, name, full):
+        self.name = name
+        self.package = full.rpartition(".")[0] if full else NOT_FOUND
+        self.functions, self.elsewhere = set(), set()
+        self.places = []
+        self.wildcards = set()
+
+
+def link_usage(linker, results, write_row):
+    """Match references to data objects. Returns the objects without source."""
+    missing = {}
+    for result, file, reference in linker.references(results):
+        (name, scope, owner, place, place_line, is_function, used_as, written,
+         is_expression, line, count) = reference
+        found, full = linker.resolve(name, scope, file)
+        outer = name
+        while found and "." in outer and not any(item.is_data_object for item in found):
+            # OrderRequest.Builder names OrderRequest too.
+            outer = outer.rpartition(".")[0]
+            holders, holder_name = linker.resolve(outer, scope, file)
+            if not holders:
+                break
+            found, full = holders, holder_name
+        targets = [item for item in found if item.is_data_object]
+        location = f"{file['path']}:{line}"
+        where = f"{owner}.{place}" if place else f"{owner or NOT_FOUND} (class)"
+        if place and not is_function:
+            where += " (field)"
+        site = (result["repo"], file["path"], owner, place, place_line)
+        if targets:
+            # A class naming itself is not a use of it.
+            targets = [item for item in targets if not (
+                item.repo == result["repo"] and item.file["path"] == file["path"]
+                and (scope == item.fqn or scope.startswith(item.fqn + ".")))]
+            if not targets:
+                continue
+            if len(found) == 1:
+                defined, shown = targets[0].repo, targets[0].name
+                (targets[0].functions if is_function else targets[0].elsewhere).add(site)
+            else:
+                shown = targets[0].name
+                defined = "Several sources: " + ", ".join(sorted({t.repo for t in targets}))
+                for item in targets:
+                    item.ambiguous.add(site)
+        elif not found and not (is_expression and not full):
+            shown = name.split(".")[-1]
+            if is_expression and "." in name:
+                # A constant or package path cannot be proven to be a class.
+                if name.split(".")[0] not in file["imports"]:
+                    continue
+                shown, full = name.split(".")[0], file["imports"][name.split(".")[0]]
+            if not shown.endswith(tuple(DATA_NAME_ENDINGS)):
+                continue
+            if full and any(full.startswith(p + ".") for p in IGNORED_LIBRARY_PACKAGES):
+                continue
+            item = missing.setdefault((shown, full), MissingObject(shown, full))
+            (item.functions if is_function else item.elsewhere).add(site)
+            item.places.append((result["repo"], location, result, file["path"], line))
+            if not full:
+                item.wildcards.update(file["wildcards"])
+            defined = NOT_FOUND
+        else:
+            continue
+        write_row([shown, defined, result["repo"], where, used_as, written, count, location],
+                  source_link(result["browse"], result["commit"], file["path"], line))
+    return sorted(missing.values(), key=lambda item: (item.name.lower(), item.package))
+
+
+# =============================================================================
+# 6. COMPARE: flag similar objects
+# =============================================================================
+
+def plain_type(text):
+    """java.lang.String and String are the same for comparing."""
+    return re.sub(r"\b(?:[a-z_]\w*\.)+(?=[A-Z])", "", text).replace(" ", "")
+
+
+def compare(first, second):
+    a, b = first.fields, second.fields
+    shared = a.keys() & b.keys()
+    # Fields both get from the same parent class are already shared in the code.
+    from_parent = {name for name in shared if a[name][1] is b[name][1]}
+    shared -= from_parent
+    union = len(a.keys() | b.keys()) - len(from_parent)
+    conflicts = [f"{name}: {a[name][2]} vs {b[name][2]}" for name in sorted(shared)
+                 if plain_type(a[name][2]) != plain_type(b[name][2])]
+    return {"first": first, "second": second, "shared": sorted(shared),
+            "only_first": sorted(a.keys() - b.keys()), "only_second": sorted(b.keys() - a.keys()),
+            "conflicts": conflicts, "from_parent": sorted(from_parent),
+            "overlap": len(shared) / union if union else None}
+
+
+def candidate_pairs(objects, threshold):
+    """Pairs that can reach the threshold, without comparing every object with
+    every other (prefix filtering on the rarest field names)."""
+    frequency = collections.Counter(name for item in objects for name in item.fields)
+    order = sorted((i for i, item in enumerate(objects) if len(item.fields) >= MIN_SHARED_FIELDS),
+                   key=lambda i: len(objects[i].fields))
+    index = collections.defaultdict(list)
+    for i in order:
+        names = sorted(objects[i].fields, key=lambda name: (frequency[name], name))
+        size = len(names)
+        needed = max(1, math.ceil(threshold * size - 1e-9))
+        seen = set()
+        for name in names[:size - needed + 1]:
+            for j in index[name]:
+                if j not in seen and len(objects[j].fields) >= needed:
+                    seen.add(j)
+            index[name].append(i)
+        for j in seen:
+            yield min(i, j), max(i, j)
+
+
+def find_similar(objects):
+    """Flagged pairs, each with its reason. Sets group and similar on the objects."""
+    threshold = SIMILARITY_PERCENT / 100
+    by_name = collections.defaultdict(list)
+    for index, item in enumerate(objects):
+        by_name[item.name].append(index)
+    same_name = {(i, j) for group in by_name.values() for n, i in enumerate(group)
+                 for j in group[n + 1:]}
+    pairs = []
+    for i, j in same_name.union(candidate_pairs(objects, threshold)):
+        pair = compare(objects[i], objects[j])
+        reasons = ["Same name"] if (i, j) in same_name else []
+        if (pair["overlap"] or 0) >= threshold - 1e-9 and len(pair["shared"]) >= MIN_SHARED_FIELDS:
+            reasons.append("Similar fields")
+        if reasons:
+            pair["reason"] = " + ".join(reasons)
+            pairs.append((i, j, pair))
+
+    leader = list(range(len(objects)))
+
+    def find(i):
+        while leader[i] != i:
+            leader[i] = leader[leader[i]]
+            i = leader[i]
+        return i
+
+    for i, j, _ in pairs:
+        objects[i].similar += 1
+        objects[j].similar += 1
+        a, b = sorted((find(i), find(j)))
+        leader[b] = a
+    numbers = {}
+    for i, item in enumerate(objects):
+        if item.similar:
+            item.group = numbers.setdefault(find(i), len(numbers) + 1)
+    pairs.sort(key=lambda p: (p[2]["first"].group, -(p[2]["overlap"] or 0), p[0], p[1]))
+    return [pair for _, _, pair in pairs]
+
+
+def find_facts(objects, pairs, linker, incomplete):
+    """Measurable facts only: no advice and no judgement."""
+    note = " Some code could not be read, see Scan log." if incomplete else ""
+    twins, by_name = collections.defaultdict(list), collections.defaultdict(list)
+    signature = {}
+    for item in objects:
+        signature[id(item)] = frozenset((n, plain_type(v[2])) for n, v in item.fields.items())
+        by_name[item.name].append(item)
+    for pair in pairs:
+        if pair["overlap"] == 1 and not pair["conflicts"]:
+            twins[id(pair["first"])].append(pair)
+            twins[id(pair["second"])].append(pair)
+
+    def listed(items):
+        names = [f"{item.repo} {item.name}" for item in items]
+        return ", ".join(names[:10]) + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+
+    facts = []
+    for item in objects:
+        if id(item) in twins:
+            others = [pair["second"] if pair["first"] is item else pair["first"]
+                      for pair in twins[id(item)]]
+            facts.append(("Exact duplicate", item, f"Same field names and types as {listed(others)}"))
+    for group in by_name.values():
+        versions = len({signature[id(item)] for item in group})
+        for item in group if versions > 1 else []:
+            others = [o for o in group if signature[id(o)] != signature[id(item)]]
+            facts.append(("Same name, different fields", item, f"Differs from {listed(others)}"))
+    for item in objects:
+        if not (item.functions or item.elsewhere or item.ambiguous):
+            facts.append(("No usage found", item, "Its name is not used outside itself in any "
+                          "scanned repository." + note))
+        elif not (item.functions or item.elsewhere):
+            facts.append(("Usage cannot be tied to one source", item,
+                          "It is used, but several repositories define the same full name"))
+    for item in objects:
+        own = set(item.data["own_members"])
+        for field in item.data["fields"]:
+            if "static" in field["mods"] or not {"private", "component"} & set(field["mods"]):
+                continue
+            names = accessor_names(field["name"])
+            if all(linker.members[name] - (name in own) <= 0 for name in names):
+                facts.append(("Field not used outside its file", item,
+                              f"{field['name']}: no getter, setter or direct access with a matching "
+                              "name. Use by JSON, JPA or other reflection is not visible." + note))
+    for item in objects:
+        if len(item.fields) >= LARGE_OBJECT_FIELDS:
+            facts.append(("Large object", item, f"{len(item.fields)} fields"))
+    return facts
+
+
+# =============================================================================
+# 7. OUTPUT: Excel and JSON
+# =============================================================================
+
+HEADER_FILL = PatternFill("solid", fgColor="1F3864")
+HEADER_FONT = Font(name="Calibri", bold=True, color="FFFFFF")
+GROUP_FILLS = [PatternFill("solid", fgColor="FFF2CC"), PatternFill("solid", fgColor="DDEBF7")]
+LINK_FONT = Font(name="Calibri", color="0563C1", underline="single")
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+EXCEL_MAX_ROWS = 1_048_576
+EXCEL_MAX_LINKS = 65_000
+
+SHEETS = {
+    "Objects": [("Group", 8), ("Object", 32), ("Kind", 20), ("Matched rule", 38), ("Project/Repo", 26),
+                ("Package", 34), ("Inheritance", 40), ("Implements", 24), ("Fields", 9),
+                ("Inherited fields", 10), ("Used in functions", 11), ("Used elsewhere", 11),
+                ("Unclear uses", 10), ("Same name in other repos", 13), ("Similar objects", 10),
+                ("File:line", 70)],
+    "Fields": [("Object", 32), ("Project/Repo", 26), ("Field", 26), ("Type", 30), ("Annotations", 50),
+               ("Modifiers", 18), ("Declared or inherited", 36), ("File:line", 70)],
+    "Usage": [("Object", 32), ("Defined in", 26), ("Used in repo", 26), ("Class.function", 48),
+              ("Used as", 20), ("Type as written", 36), ("Times", 8), ("File:line", 70)],
+    "Compare": [("Group", 8), ("Object A", 30), ("Repo A", 24), ("Object B", 30), ("Repo B", 24),
+                ("Why flagged", 26), ("Overlap", 9), ("Shared fields", 9), ("Shared field names", 40),
+                ("Only in A", 34), ("Only in B", 34), ("Type conflicts", 40),
+                ("From same parent", 24), ("Location A", 60), ("Location B", 60)],
+    "Findings": [("Finding", 32), ("Object", 32), ("Project/Repo", 26), ("Group", 8), ("Detail", 90),
+                 ("File:line", 70)],
+    "Scan log": [("Project/Repo", 30), ("Status", 10), ("Commit", 42), ("Java files", 9), ("Scanned", 9),
+                 ("Tests skipped", 9), ("Generated skipped", 10), ("Data objects", 9),
+                 ("Files with syntax errors", 11), ("Files not read", 9), ("Seconds", 9), ("Detail", 100)],
+    "About": [("Item", 34), ("Explanation", 130)],
+}
+
+
+def clean(value):
+    if not isinstance(value, str):
+        return value
+    value = CONTROL_CHARACTERS.sub("?", value)
+    if len(value) > 32_000:
+        value = value[:32_000] + "... (cut, see JSON)"
+    return "'" + value if value.startswith("=") else value
+
+
+class Report:
+    """Streams rows to the workbook and to the JSON file as they are produced."""
+
+    def __init__(self, json_path):
+        self.book = Workbook(write_only=True)
+        self.pages = {title: [] for title in SHEETS}
+        self.rows, self.links, self.totals = {}, {}, collections.Counter()
+        for title in SHEETS:
+            self._add_page(title)
+        self.json_path = json_path         # written under another name until complete
+        self.json_part = json_path.with_name(json_path.name + ".part")
+        self.json = open(self.json_part, "w", encoding="utf-8")
+        self.json.write("{")
+        self.section = None
+
+    def _add_page(self, title):
+        number = len(self.pages[title]) + 1
+        name = title if number == 1 else f"{title} {number}"
+        position = sum(len(pages) for t, pages in self.pages.items()
+                       if list(SHEETS).index(t) <= list(SHEETS).index(title))
+        sheet = self.book.create_sheet(name, position)
+        self.pages[title].append(sheet)
+        sheet.freeze_panes = "A2" if title in ("Scan log", "About") else "C2"
+        for index, (_, width) in enumerate(SHEETS[title], 1):
+            sheet.column_dimensions[get_column_letter(index)].width = width
+        header = []
+        for label, _ in SHEETS[title]:
+            cell = WriteOnlyCell(sheet, label)
+            cell.fill, cell.font = HEADER_FILL, HEADER_FONT
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+            header.append(cell)
+        sheet.append(header)
+        self.rows[title], self.links[title] = 1, 0
+
+    def write(self, title, values, fill=None, links=None, percent=None, extra=None):
+        """links: {column index: address}; extra: values that only the JSON gets."""
+        if self.rows[title] >= EXCEL_MAX_ROWS:
+            self._add_page(title)
+        sheet = self.pages[title][-1]
+        cells = [clean(value) for value in values]
+        for index, value in enumerate(cells):
+            link = (links or {}).get(index)
+            if link and (self.links[title] >= EXCEL_MAX_LINKS or len(link) > 2000):
+                link = None
+            if fill or link or index == percent:
+                cell = WriteOnlyCell(sheet, value)
+                if fill:
+                    cell.fill = fill
+                if link:
+                    cell.hyperlink, cell.font = link, LINK_FONT
+                    self.links[title] += 1
+                if index == percent:
+                    cell.number_format = "0%"
+                cells[index] = cell
+        sheet.append(cells)
+        self.rows[title] += 1
+        self.totals[title] += 1
+        self._json_row(title, dict(zip((label for label, _ in SHEETS[title]), values), **(extra or {})))
+
+    def _json_row(self, title, row):
+        if title != self.section:
+            self.json.write(("\n]," if self.section else "") + f"\n{json.dumps(title)}: [\n")
+            self.section = title
+        else:
+            self.json.write(",\n")
+        text = json.dumps(row, ensure_ascii=False)
+        self.json.write(text.encode("utf-8", "replace").decode("utf-8"))
+
+    def save(self, path):
+        self.json.write("\n]")
+        for title in SHEETS:
+            if not self.totals[title]:
+                self.json.write(f",\n{json.dumps(title)}: []")
+        self.json.write("\n}\n")
+        self.json.close()
+        os.replace(self.json_part, self.json_path)
+        for title, pages in self.pages.items():
+            for number, sheet in enumerate(pages, 1):
+                last = self.rows[title] if number == len(pages) else EXCEL_MAX_ROWS
+                sheet.auto_filter.ref = f"A1:{get_column_letter(len(SHEETS[title]))}{last}"
+        try:
+            self.book.save(path)
+            return path
+        except PermissionError:        # usually: the old file is still open in Excel
+            other = path.with_name(f"{path.stem}_{datetime.now():%Y%m%d_%H%M%S}{path.suffix}")
+            self.book.save(other)
+            return other
+
+
+def write_objects(report, objects, missing):
+    repos_by_name = collections.defaultdict(set)
+    for item in objects:
+        repos_by_name[item.name].add(item.repo)
+    # Flagged groups first, then the rest by name.
+    for item in sorted(objects, key=lambda i: (i.group is None, i.group or 0)):
+        inherited = sum(1 for value in item.fields.values() if value[1] is not item)
+        fill = GROUP_FILLS[item.group % 2] if item.group else None
+        report.write("Objects", [
+            item.group, item.name, item.data["label"], "; ".join(item.data["rules"]), item.repo,
+            item.file["package"] or "(default)", " > ".join(item.chain), item.data["implements"],
+            len(item.fields), inherited, len(item.functions), len(item.elsewhere),
+            len(item.ambiguous), len(repos_by_name[item.name]) - 1, item.similar, item.location],
+            fill, {15: item.link})
+    for item in missing:
+        repo, location, result, path, line = item.places[0]
+        detail = f"Source not found. Used at {repo} {location}"
+        if len(item.places) > 1:
+            detail += f" (+{len(item.places) - 1} more, see Usage)"
+        if item.package == NOT_FOUND and item.wildcards:
+            detail += ". Wildcard imports in those files: " + ", ".join(sorted(item.wildcards))
+        report.write("Objects", [
+            None, item.name, NOT_FOUND, f"Name ends with {next(e for e in DATA_NAME_ENDINGS if item.name.endswith(e))}",
+            NOT_FOUND, item.package, NOT_FOUND, NOT_FOUND, None, None, len(item.functions),
+            len(item.elsewhere), None, None, None, detail],
+            None, {15: source_link(result["browse"], result["commit"], path, line)})
+
+
+def write_fields(report, objects):
+    for item in objects:
+        rows = [(field, item, field["type"]) for field in item.data["fields"]
+                if "static" in field["mods"]]
+        for field, origin, type_text in [*item.fields.values(), *rows]:
+            mods = " ".join(m for m in field["mods"] if m != "component")
+            source = "Declared" if origin is item else f"Inherited from {origin.name} [{origin.repo}]"
+            report.write("Fields", [
+                item.name, item.repo, field["name"], type_text, " ".join(field["ann"]), mods, source,
+                f"{origin.file['path']}:{field['line']}"],
+                None, {7: source_link(origin.browse, origin.commit, origin.file["path"], field["line"])})
+
+
+def write_compare(report, pairs):
+    for pair in pairs:
+        a, b = pair["first"], pair["second"]
+        report.write("Compare", [
+            a.group, a.name, a.repo, b.name, b.repo, pair["reason"], pair["overlap"],
+            len(pair["shared"]), ", ".join(pair["shared"]), ", ".join(pair["only_first"]),
+            ", ".join(pair["only_second"]), "; ".join(pair["conflicts"]),
+            ", ".join(pair["from_parent"]), a.location, b.location],
+            GROUP_FILLS[a.group % 2], {13: a.link, 14: b.link}, percent=6)
+
+
+def write_scan_log(report, results, problems):
+    for entry, reason in problems:
+        report.write("Scan log", [entry, "Failed", "", 0, 0, 0, 0, 0, 0, 0, 0, reason])
+    for result in results:
+        stats = result["stats"]
+        broken, unread = stats.get("syntax_errors", []), stats.get("unreadable", [])
+        detail = [result["detail"]] if result["detail"] else []
+        for label, paths in (("Syntax errors", broken), ("Not read", unread)):
+            if paths:
+                more = f" and {len(paths) - 20} more (all in the JSON)" if len(paths) > 20 else ""
+                detail.append(f"{label}: {', '.join(paths[:20])}{more}")
+        report.write("Scan log", [
+            result["repo"], result["status"], result["commit"], stats.get("java_files", 0),
+            stats.get("scanned", 0), stats.get("tests_skipped", 0), stats.get("generated_skipped", 0),
+            stats.get("objects", 0), len(broken), len(unread), result["seconds"], ". ".join(detail)],
+            extra={"Syntax error files": broken, "Unread files": unread})
+
+
+def write_about(report):
+    rows = [
+        ("Created", f"{datetime.now():%Y-%m-%d %H:%M}"),
+        ("Scanned", f"{BITBUCKET_URL}, branch {BRANCH}: {', '.join(PROJECTS)}"),
+        ("Data object rules", f"Classes and records with @{', @'.join(DATA_ANNOTATIONS)}; names ending in "
+         f"{', '.join(DATA_NAME_ENDINGS)}; Java records: {INCLUDE_RECORDS}; classes with only fields and "
+         f"getters/setters: {INCLUDE_FIELD_AND_ACCESSOR_CLASSES}. The Matched rule column shows which applied."),
+        ("-", "The source of this class was not found in the scanned code, for example because it comes from "
+         "an external JAR. The location shows where it is used. Listed only when the name matches the naming "
+         f"rule and it is not known to come from {', '.join(IGNORED_LIBRARY_PACKAGES)}."),
+        ("Group", "Objects with the same name or similar fields, directly or through another object in the "
+         "group. The Compare sheet shows each direct match. Nothing is suggested or changed."),
+        ("Overlap", f"Shared field names divided by all field names of both objects. Flagged from "
+         f"{SIMILARITY_PERCENT}% with at least {MIN_SHARED_FIELDS} shared fields. Inherited fields count. Fields "
+         "both objects inherit from the same parent class are left out and shown in From same parent."),
+        ("Used in functions", "Number of methods and constructors that name the object. Used elsewhere counts "
+         "fields and class declarations."),
+        ("Usage limits", "Usage is recorded where the code names the type. A chained call such as "
+         "service.find().getName(), a variable declared with var, and use by reflection do not name it."),
+        ("Unclear uses", "Several repositories define a class with the same full name and the code does not "
+         "show which one is meant, so the use is not counted for any of them."),
+        ("Object names", "A nested class is shown as Outer.Inner, and only matches the same Outer.Inner by name."),
+        ("Skipped code", f"Tests: {SKIP_TESTS}. Generated code: {SKIP_GENERATED}. Counts are in the Scan log."),
+    ]
+    for row in rows:
+        report.write("About", row)
+
+
+# =============================================================================
+# 8. MAIN
+# =============================================================================
+
+def check_configuration():
+    problems = []
+    if not re.match(r"https?://[^/]", BITBUCKET_URL) or "bitbucket.example.com" in BITBUCKET_URL:
+        problems.append("BITBUCKET_URL must be the address of your Bitbucket")
+    if not BITBUCKET_TOKEN or BITBUCKET_TOKEN == "PUT-YOUR-TOKEN-HERE":
+        problems.append("BITBUCKET_TOKEN is not set")
+    if not PROJECTS:
+        problems.append("PROJECTS is empty")
+    if not isinstance(PARALLEL_REPOS, int) or PARALLEL_REPOS < 1:
+        problems.append("PARALLEL_REPOS must be 1 or more")
+    if not 1 <= SIMILARITY_PERCENT <= 100:
+        problems.append("SIMILARITY_PERCENT must be from 1 to 100")
+    if not OUTPUT_FILE.lower().endswith(".xlsx"):
+        problems.append("OUTPUT_FILE must end with .xlsx")
+    if CA_BUNDLE and not Path(CA_BUNDLE).is_file():
+        problems.append(f"CA_BUNDLE does not exist: {CA_BUNDLE}")
+    try:
+        version = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout
+        numbers = tuple(int(n) for n in re.findall(r"\d+", version)[:2])
+        if numbers < (2, 31):
+            problems.append(f"git 2.31 or newer is needed, found: {version.strip()}")
+    except FileNotFoundError:
+        problems.append("git is not installed or not on the PATH")
+    if problems:
+        raise AnalyzerError("Please fix the configuration at the top of this file:\n  - "
+                            + "\n  - ".join(problems))
+
+
+def find_repositories():
+    bitbucket, repos, problems = Bitbucket(), {}, []
+    for entry in PROJECTS:
+        try:
+            found = bitbucket.repositories(entry)
+            log(f"{entry}: {len(found)} repositories")
+            if not found:
+                problems.append((entry, "The project has no repositories this token can see"))
+            repos.update((repo["id"], repo) for repo in found)
+        except AnalyzerError as error:
+            log(f"{entry}: {error}")
+            problems.append((entry, str(error)))
+    return list(repos.values()), problems
+
+
+def main():
+    check_configuration()
+    output = Path(OUTPUT_FILE).resolve()
+    working = Path(WORKING_FOLDER).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    working.mkdir(parents=True, exist_ok=True)
+    for leftover in working.glob("run-*"):
+        log(f"Note: {leftover} is left from another run. Delete it if that run is over.")
+
+    repos, problems = find_repositories()
+    if not repos:
+        raise AnalyzerError("No repositories to scan")
+    run_folder = working / f"run-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
+    run_folder.mkdir()
+    try:
+        log(f"Scanning {len(repos)} repositories, {PARALLEL_REPOS} at a time")
+        results = process_all(repos, run_folder)
+        if not any(result["index"] for result in results):
+            raise AnalyzerError("No repository could be scanned; the reasons are listed above")
+
+        log("Linking objects across repositories")
+        linker = Linker(results)
+        objects = linker.data_objects
+        for item in objects:
+            linker.load_fields(item)
+        json_path = output.with_suffix(".json")
+        report = Report(json_path)
+        missing = link_usage(linker, results, lambda row, link: report.write(
+            "Usage", row, None, {7: link}))
+
+        log("Comparing objects")
+        pairs = find_similar(objects)
+        incomplete = bool(problems) or any(
+            r["status"] != "Scanned" or r["stats"]["syntax_errors"] or r["stats"]["unreadable"]
+            for r in results)
+        write_objects(report, objects, missing)
+        write_fields(report, objects)
+        write_compare(report, pairs)
+        for finding, item, detail in find_facts(objects, pairs, linker, incomplete):
+            report.write("Findings", [finding, item.name, item.repo, item.group, detail, item.location],
+                         None, {5: item.link})
+        write_scan_log(report, results, problems)
+        write_about(report)
+        saved = report.save(output)
+    finally:
+        delete_folder(run_folder)
+
+    failed = [r for r in results if r["status"] != "Scanned"]
+    log(f"{len(objects)} data objects, {len(missing)} more without source, "
+        f"{len({o.group for o in objects if o.group})} groups of similar objects")
+    if failed or problems:
+        log(f"{len(failed) + len(problems)} entries failed, see the Scan log sheet")
+    log(f"Excel: {saved}")
+    log(f"JSON:  {json_path}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AnalyzerError as problem:
+        sys.exit(f"\n{problem}")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. No output was written.")
