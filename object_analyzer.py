@@ -39,6 +39,9 @@ BRANCH = "master"
 # --- How a data object is recognized (classes and records only) --------------
 DATA_ANNOTATIONS = ["Entity", "Embeddable", "Document"]
 DATA_NAME_ENDINGS = ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"]
+# Classes that implement or extend a type whose name ends like this (Model,
+# ApiDataModel, ServiceModel), directly or through a parent class or interface:
+DATA_PARENT_ENDINGS = ["Model"]
 INCLUDE_RECORDS = True
 INCLUDE_FIELD_AND_ACCESSOR_CLASSES = True         # only fields + getters/setters
 
@@ -565,12 +568,15 @@ def read_java_file(source, tree):
                 arguments = [one_line(a) for block in children(parent, "type_arguments")
                              for a in block.named_children]
             interfaces = node.child_by_field_name("interfaces")
+            listed = interfaces or next(iter(children(node, "extends_interfaces")), None)
+            interface_names = [bare_type_name(item) for block in (children(listed, "type_list") if listed else [])
+                               for item in block.named_children]
             types.append({
                 "fqn": full_name, "name": owner, "java": TYPE_DECLARATIONS[kind], "scope": context.scope,
                 "line": line_of(node.child_by_field_name("name")), "label": label, "rules": rules,
                 "extends": bare_type_name(parent) if parent is not None else "",
                 "extends_text": one_line(parent) if parent is not None else "",
-                "extends_args": arguments, "type_vars": type_vars,
+                "extends_args": arguments, "interfaces": [name for name in interface_names if name], "type_vars": type_vars,
                 "implements": one_line(interfaces)[len("implements"):].strip() if interfaces else "",
                 "ann": [text for _, text in annotations], "fields": fields,
                 "nested": bool(context.owner)})
@@ -667,7 +673,7 @@ def read_java_file(source, tree):
         first, count = merged.get(key, (reference[8], 0))
         merged[key] = (min(first, reference[8]), count + 1)
     for item in types:
-        if item["rules"]:
+        if item["fields"]:
             wanted = {name for field in item["fields"] for name in accessor_names(field["name"])}
             item["own_members"] = sorted(wanted & members)
     return {"package": package, "imports": imports,
@@ -681,7 +687,7 @@ def index_checkout(folder, list_file, index_file):
     paths = json.loads(Path(list_file).read_text())
     files, member_files = [], collections.Counter()
     stats = {"java_files": len(paths), "scanned": 0, "tests_skipped": 0, "generated_skipped": 0,
-             "objects": 0, "syntax_errors": [], "unreadable": []}
+             "syntax_errors": [], "unreadable": []}
     for path in paths:
         shown = path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
         if SKIP_TESTS and is_test_path(path):
@@ -715,7 +721,6 @@ def index_checkout(folder, list_file, index_file):
         stats["scanned"] += 1
         if tree.root_node.has_error:
             stats["syntax_errors"].append(shown)
-        stats["objects"] += sum(1 for item in types if item["rules"])
         member_files.update(members)
         folder_path = shown.rpartition("/")[0]
         package_path = context["package"].replace(".", "/")
@@ -839,9 +844,48 @@ class Linker:
                 file["repo"] = result["repo"]
                 for data in file.pop("types"):
                     self.types[data["fqn"]].append(JavaType(data, file, result))
+        self.interfaces_without_source = set()
+        self._apply_parent_rule()
         self.data_objects = sorted(
             (item for group in self.types.values() for item in group if item.is_data_object),
             key=lambda item: (item.name.lower(), item.repo, item.location))
+        found = collections.Counter(item.repo for item in self.data_objects)
+        for result in results:
+            result["stats"]["objects"] = found[result["repo"]]
+
+    def _apply_parent_rule(self):
+        """Classes that are data objects because of what they implement or extend.
+        This needs all repositories, because the parent can be in another one."""
+        for item in [item for group in self.types.values() for item in group]:
+            for written in item.data["interfaces"]:
+                types, full = self.resolve(written, item.data["scope"], item.file)
+                if not types:
+                    self.interfaces_without_source.add((written.rpartition(".")[2], full))
+            if item.data["java"] not in ("class", "record"):
+                continue
+            match = self._data_parent(item, set())
+            if match:
+                full, through = match
+                name = full.rpartition(".")[2]
+                rule = f"Implements or extends {name}" + (f" ({full})" if "." in full else "")
+                item.data["rules"].append(rule + (f" through {through}" if through else ""))
+                item.data["label"] = item.data["label"] or name
+
+    def _data_parent(self, item, seen):
+        """(name of the DATA_PARENT_ENDINGS type, parent it comes through) or None."""
+        seen.add(id(item))
+        resolved = []
+        extends = [item.data["extends"]] if item.data["extends"] else []
+        for written in [*extends, *item.data["interfaces"]]:
+            types, full = self.resolve(written, item.data["scope"], item.file)
+            if written.endswith(tuple(DATA_PARENT_ENDINGS)):
+                return full or written, ""
+            resolved.append((written, types))
+        for written, types in resolved:
+            matches = [self._data_parent(parent, seen) for parent in types if id(parent) not in seen]
+            if matches and all(matches):      # with several sources, all must agree
+                return matches[0][0], written
+        return None
 
     def nearest(self, fqn, file):
         """Types with this full name: same source folder first, then same
@@ -1022,6 +1066,8 @@ def link_usage(linker, results, write_row):
                 continue
             if full and any(full.startswith(p + ".") for p in IGNORED_LIBRARY_PACKAGES):
                 continue
+            if (shown, full) in linker.interfaces_without_source:
+                continue                        # a class implements it, so it holds no data
             item = missing.setdefault((shown, full), MissingObject(shown, full))
             (item.functions if is_function else item.elsewhere).add(site)
             item.places.append((result["repo"], location, result, file["path"], line))
@@ -1177,7 +1223,7 @@ def find_facts(objects, pairs, linker, incomplete):
             facts.append(("Usage cannot be tied to one source", item,
                           "It is used, but several repositories define the same full name"))
     for item in objects:
-        own = set(item.data["own_members"])
+        own = set(item.data.get("own_members", ()))
         for field in item.data["fields"]:
             if "static" in field["mods"] or not {"private", "component"} & set(field["mods"]):
                 continue

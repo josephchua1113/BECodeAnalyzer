@@ -42,6 +42,7 @@ TEST_SETTINGS = {
     "BRANCH": "master",
     "DATA_ANNOTATIONS": ["Entity", "Embeddable", "Document"],
     "DATA_NAME_ENDINGS": ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"],
+    "DATA_PARENT_ENDINGS": ["Model"],
     "INCLUDE_RECORDS": True,
     "INCLUDE_FIELD_AND_ACCESSOR_CLASSES": True,
     "COMPARE_MORE_THAN_FIELDS": 5,
@@ -72,6 +73,22 @@ REPOSITORIES = {
                 public K getId() { return id; }
                 public void setId(K id) { this.id = id; }
             }""",
+        # Classes with behavior, so only the Model interface makes them data objects.
+        "src/main/java/com/x/model/Model.java": "package com.x.model; public interface Model { }",
+        "src/main/java/com/x/model/ServiceModel.java":
+            "package com.x.model; public interface ServiceModel<K, V> { }",
+        "src/main/java/com/x/model/Parcel.java":
+            "package com.x.model; class Parcel implements ServiceModel<Long, String> { int size; void pack() { } }",
+        "src/main/java/com/x/model/Tracked.java":
+            "package com.x.model; public interface Tracked<T> extends java.io.Serializable, Model { }",
+        "src/main/java/com/x/model/Invoice.java": """
+            package com.x.model;
+            public class Invoice implements Comparable<Invoice>, Model {
+                private int total;
+                int calculate() { return total * 2; }
+            }""",
+        "src/main/java/com/x/model/Shipment.java":
+            "package com.x.model; class Shipment implements Tracked<String> { int weight; void ship() { } }",
         # Two children that share fields only through their parent.
         "src/main/java/com/x/common/RedDto.java":
             "package com.x.common; public class RedDto extends BaseDto<Long> { private String red; }",
@@ -79,6 +96,10 @@ REPOSITORIES = {
             "package com.x.common; public class BlueDto extends BaseDto<Long> { private String blue; }",
     },
     "PAY/billing": {
+        # Gets Model through a parent class in another repository.
+        "src/main/java/com/x/billing/Refund.java": """
+            package com.x.billing;
+            class Refund extends com.x.model.Invoice { String why; void send() { } }""",
         "src/main/java/com/x/billing/CustomerDto.java": """
             package com.x.billing;
             import com.x.common.*;
@@ -166,6 +187,15 @@ REPOSITORIES = {
                 @OneToMany(targetEntity = Order.class) java.util.List<Order> orders;
                 public boolean isVip() { return true; }
             }""",
+        # The source of these parents is not available, but the code names them.
+        "src/main/java/com/x/crm/Lead.java": """
+            package com.x.crm;
+            import com.z.external.ApiDataModel;
+            class Lead implements ApiDataModel { int score; void rate() { } }""",
+        "src/main/java/com/x/crm/Ticket.java":
+            "package com.x.crm; class Ticket extends com.z.external.BaseModel { int no; void close() { } }",
+        "src/main/java/com/x/crm/Worker.java":
+            "package com.x.crm; class Worker implements com.z.external.Modeler { int no; void run() { } }",
         # Shares 6 fields with Customer and 5 with Five, which has the same 5 and no more.
         "src/main/java/com/x/crm/Six.java":
             "package com.x.crm; class SixVo { Long f1; String f2, f3, f4, f5, f6, g1, g2, g3, g4, g5; }",
@@ -385,7 +415,9 @@ class FindingObjects(AnalyzerTest):
             ("PayRequest.LineVo", "PAY/billing"), ("BillService.LocalPair", "PAY/billing"),
             ("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2"), ("CustomerDto", "CRM/core"),
             ("Customer", "CRM/core"), ("Order", "CRM/core"), ("SixVo", "CRM/core"),
-            ("FiveVo", "CRM/core"), ("AddressDto", "-")]))
+            ("FiveVo", "CRM/core"), ("Invoice", "PAY/common"), ("Shipment", "PAY/common"),
+            ("Refund", "PAY/billing"), ("Lead", "CRM/core"), ("Ticket", "CRM/core"), ("AddressDto", "-"),
+            ("Parcel", "PAY/common"), ("BaseModel", "-")]))
 
     def test_matched_rules(self):
         self.assertEqual(self.one("Objects", Object="Order")["Matched rule"],
@@ -396,6 +428,22 @@ class FindingObjects(AnalyzerTest):
                          "Only fields and getters/setters")
         self.assertEqual(self.one("Objects", Object="PayRequest")["Matched rule"],
                          "Name ends with Request")
+
+    def test_classes_that_implement_a_type_ending_in_model(self):
+        rule = "Implements or extends "
+        for name, parent, through in [
+                ("Invoice", "Model (com.x.model.Model)", ""),
+                ("Shipment", "Model (com.x.model.Model)", " through Tracked"),
+                ("Refund", "Model (com.x.model.Model)", " through com.x.model.Invoice"),
+                ("Parcel", "ServiceModel (com.x.model.ServiceModel)", ""),
+                ("Lead", "ApiDataModel (com.z.external.ApiDataModel)", ""),
+                ("Ticket", "BaseModel (com.z.external.BaseModel)", "")]:
+            expected = rule + parent + through
+            row = self.one("Objects", Object=name)
+            self.assertEqual((row["Matched rule"], row["Kind"]), (expected, parent.split()[0]), name)
+
+    def test_object_count_in_the_scan_log(self):
+        self.assertEqual(self.one("Scan log", "PAY/common")["Data objects"], 6)
 
     def test_location_and_link(self):
         row = self.one("Objects", "CRM/core", Object="CustomerDto")
@@ -543,7 +591,8 @@ class Findings(AnalyzerTest):
         self.assertEqual(self.found("No usage found"), {
             ("Money", "PAY/billing"), ("Plain", "PAY/billing"), ("Customer", "CRM/core"),
             ("RedDto", "PAY/common"), ("BlueDto", "PAY/common"), ("SixVo", "CRM/core"),
-            ("FiveVo", "CRM/core")})
+            ("FiveVo", "CRM/core"), ("Shipment", "PAY/common"), ("Refund", "PAY/billing"),
+            ("Parcel", "PAY/common"), ("Lead", "CRM/core"), ("Ticket", "CRM/core")})
         self.assertEqual(self.found("Large object"),
                          {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing"),
                           ("SixVo", "CRM/core"), ("FiveVo", "CRM/core")})
