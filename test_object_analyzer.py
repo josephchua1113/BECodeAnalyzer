@@ -40,6 +40,8 @@ TEST_SETTINGS = {
     "PARALLEL_REPOS": 3,
     "PROJECTS": ["PAY", "CRM/core", "CRM/nomaster", "MISSING"],
     "BRANCH": "master",
+    "DATA_FOLDERS": ["model"],
+    "INCLUDE_OBJECTS_OUTSIDE_FOLDERS": True,     # test_... in ModelFolderOnly turn this off
     "DATA_ANNOTATIONS": ["Entity", "Embeddable", "Document"],
     "DATA_NAME_ENDINGS": ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"],
     "DATA_PARENT_ENDINGS": ["Model"],
@@ -74,21 +76,21 @@ REPOSITORIES = {
                 public void setId(K id) { this.id = id; }
             }""",
         # Classes with behavior, so only the Model interface makes them data objects.
-        "src/main/java/com/x/model/Model.java": "package com.x.model; public interface Model { }",
-        "src/main/java/com/x/model/ServiceModel.java":
-            "package com.x.model; public interface ServiceModel<K, V> { }",
-        "src/main/java/com/x/model/Parcel.java":
-            "package com.x.model; class Parcel implements ServiceModel<Long, String> { int size; void pack() { } }",
-        "src/main/java/com/x/model/Tracked.java":
-            "package com.x.model; public interface Tracked<T> extends java.io.Serializable, Model { }",
-        "src/main/java/com/x/model/Invoice.java": """
-            package com.x.model;
+        "src/main/java/com/x/base/Model.java": "package com.x.base; public interface Model { }",
+        "src/main/java/com/x/base/ServiceModel.java":
+            "package com.x.base; public interface ServiceModel<K, V> { }",
+        "src/main/java/com/x/base/Parcel.java":
+            "package com.x.base; class Parcel implements ServiceModel<Long, String> { int size; void pack() { } }",
+        "src/main/java/com/x/base/Tracked.java":
+            "package com.x.base; public interface Tracked<T> extends java.io.Serializable, Model { }",
+        "src/main/java/com/x/base/Invoice.java": """
+            package com.x.base;
             public class Invoice implements Comparable<Invoice>, Model {
                 private int total;
                 int calculate() { return total * 2; }
             }""",
-        "src/main/java/com/x/model/Shipment.java":
-            "package com.x.model; class Shipment implements Tracked<String> { int weight; void ship() { } }",
+        "src/main/java/com/x/base/Shipment.java":
+            "package com.x.base; class Shipment implements Tracked<String> { int weight; void ship() { } }",
         # Two children that share fields only through their parent.
         "src/main/java/com/x/common/RedDto.java":
             "package com.x.common; public class RedDto extends BaseDto<Long> { private String red; }",
@@ -99,7 +101,7 @@ REPOSITORIES = {
         # Gets Model through a parent class in another repository.
         "src/main/java/com/x/billing/Refund.java": """
             package com.x.billing;
-            class Refund extends com.x.model.Invoice { String why; void send() { } }""",
+            class Refund extends com.x.base.Invoice { String why; void send() { } }""",
         "src/main/java/com/x/billing/CustomerDto.java": """
             package com.x.billing;
             import com.x.common.*;
@@ -166,6 +168,36 @@ REPOSITORIES = {
             "package com.x; class PathDto { int a; }",
         "src/main/java/com/x/billing/MarkedDto.java":
             "package com.x.billing; @javax.annotation.Generated(\"tool\") class MarkedDto { int a; }",
+    },
+    "PAY/legacy": {
+        "src/main/java/com/old/model/AddressBook.java": """
+            package com.old.model;
+            public class AddressBook {
+                private String street;
+                public String lookup(String key) { return key + street; }
+                public static class Builder { AddressBook build() { return null; } }
+            }""",
+        "src/main/java/com/old/model/type/Status.java": """
+            package com.old.model.type;
+            public enum Status implements com.old.model.Rated {
+                OPEN(1), CLOSED(2);
+                private final int code;
+                Status(int code) { this.code = code; }
+            }""",
+        "src/main/java/com/old/model/Rated.java":
+            "package com.old.model; public interface Rated extends java.io.Serializable { int MAX = 5; }",
+        "src/main/java/com/old/Model/Upper.java": "package com.old.Model; class Upper { void run() { } }",
+        "src/main/java/com/old/models/Other.java": "package com.old.models; class Other { void run() { } }",
+        "src/main/java/com/old/ModelHelper.java": """
+            package com.old;
+            import com.old.model.AddressBook;
+            import com.old.model.type.Status;
+            import com.z.external.model.Remote;
+            class ModelHelper {
+                Remote remote;
+                void run(Status status) { new AddressBook.Builder(); }
+            }""",
+        "src/test/java/com/old/model/Fake.java": "package com.old.model; class Fake { int a; }",
     },
     "PAY/dup1": {"src/main/java/com/dup/SharedDto.java":
                  "package com.dup; public class SharedDto { public int a; public String b; public String c; }"},
@@ -308,8 +340,10 @@ analyzer = None                       # the copy of object_analyzer with TEST_SE
 server = None
 temporary = None
 folder = None
-result = {}                           # the JSON output of the full run
+result = {}                           # the JSON output with INCLUDE_OBJECTS_OUTSIDE_FOLDERS on
+folder_result = {}                    # the same with it off, which is the normal setting
 console = ""
+folder_console = ""
 
 
 def create_repositories(source_folder, git_folder):
@@ -357,7 +391,7 @@ def load_analyzer(settings, into):
 
 
 def setUpModule():
-    global analyzer, server, temporary, folder, console
+    global analyzer, server, temporary, folder, console, folder_console
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"
     temporary = tempfile.TemporaryDirectory(prefix="object-analyzer-test-", ignore_cleanup_errors=True)
     unittest.addModuleCleanup(temporary.cleanup)
@@ -372,6 +406,14 @@ def setUpModule():
         **TEST_SETTINGS, "BITBUCKET_URL": f"http://127.0.0.1:{server.server_port}",
         "OUTPUT_FILE": str(folder / "out" / "result.xlsx"),
         "WORKING_FOLDER": str(folder / "work")}, folder / "script")
+    console = run_analyzer("result", result)
+    analyzer.INCLUDE_OBJECTS_OUTSIDE_FOLDERS = False
+    folder_console = run_analyzer("folder", folder_result)
+
+
+def run_analyzer(name, into):
+    """Run everything once. Fills into with the JSON and returns the screen output."""
+    analyzer.OUTPUT_FILE = str(folder / "out" / f"{name}.xlsx")
     output = io.StringIO()
     try:
         with contextlib.redirect_stdout(output):
@@ -379,8 +421,8 @@ def setUpModule():
     except BaseException:
         print(output.getvalue())
         raise
-    console = output.getvalue()
-    result.update(json.loads((folder / "out" / "result.json").read_text(encoding="utf-8")))
+    into.update(json.loads((folder / "out" / f"{name}.json").read_text(encoding="utf-8")))
+    return output.getvalue()
 
 
 def rows(sheet, **wanted):
@@ -417,30 +459,32 @@ class FindingObjects(AnalyzerTest):
             ("Customer", "CRM/core"), ("Order", "CRM/core"), ("SixVo", "CRM/core"),
             ("FiveVo", "CRM/core"), ("Invoice", "PAY/common"), ("Shipment", "PAY/common"),
             ("Refund", "PAY/billing"), ("Lead", "CRM/core"), ("Ticket", "CRM/core"), ("AddressDto", "-"),
-            ("Parcel", "PAY/common"), ("BaseModel", "-")]))
+            ("Parcel", "PAY/common"), ("BaseModel", "-"),
+            ("AddressBook", "PAY/legacy"), ("AddressBook.Builder", "PAY/legacy"),
+            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-")]))
 
     def test_matched_rules(self):
-        self.assertEqual(self.one("Objects", Object="Order")["Matched rule"],
+        self.assertEqual(self.one("Objects", Object="Order")["Found by"],
                          "@Entity (jakarta.persistence.Entity); Only fields and getters/setters")
-        self.assertEqual(self.one("Objects", Object="Customer")["Matched rule"], "@Entity")
-        self.assertEqual(self.one("Objects", Object="Money")["Matched rule"], "Java record")
-        self.assertEqual(self.one("Objects", Object="Plain")["Matched rule"],
+        self.assertEqual(self.one("Objects", Object="Customer")["Found by"], "@Entity")
+        self.assertEqual(self.one("Objects", Object="Money")["Found by"], "Java record")
+        self.assertEqual(self.one("Objects", Object="Plain")["Found by"],
                          "Only fields and getters/setters")
-        self.assertEqual(self.one("Objects", Object="PayRequest")["Matched rule"],
+        self.assertEqual(self.one("Objects", Object="PayRequest")["Found by"],
                          "Name ends with Request")
 
     def test_classes_that_implement_a_type_ending_in_model(self):
         rule = "Implements or extends "
         for name, parent, through in [
-                ("Invoice", "Model (com.x.model.Model)", ""),
-                ("Shipment", "Model (com.x.model.Model)", " through Tracked"),
-                ("Refund", "Model (com.x.model.Model)", " through com.x.model.Invoice"),
-                ("Parcel", "ServiceModel (com.x.model.ServiceModel)", ""),
+                ("Invoice", "Model (com.x.base.Model)", ""),
+                ("Shipment", "Model (com.x.base.Model)", " through Tracked"),
+                ("Refund", "Model (com.x.base.Model)", " through com.x.base.Invoice"),
+                ("Parcel", "ServiceModel (com.x.base.ServiceModel)", ""),
                 ("Lead", "ApiDataModel (com.z.external.ApiDataModel)", ""),
                 ("Ticket", "BaseModel (com.z.external.BaseModel)", "")]:
             expected = rule + parent + through
             row = self.one("Objects", Object=name)
-            self.assertEqual((row["Matched rule"], row["Kind"]), (expected, parent.split()[0]), name)
+            self.assertEqual((row["Found by"], row["Kind"]), (expected, parent.split()[0]), name)
 
     def test_object_count_in_the_scan_log(self):
         self.assertEqual(self.one("Scan log", "PAY/common")["Data objects"], 6)
@@ -459,6 +503,51 @@ class FindingObjects(AnalyzerTest):
             self.assertEqual(rows("Objects", Object=name), [], name)
         log = self.one("Scan log", "PAY/billing")
         self.assertEqual((log["Tests skipped"], log["Generated skipped"]), (2, 2))
+
+
+class ModelFolderOnly(unittest.TestCase):
+    """The normal setting: only what is inside a model folder is listed."""
+
+    def objects(self):
+        return {row["Object"]: row for row in folder_result["Objects"]}
+
+    def test_everything_in_a_model_folder_and_nothing_else_is_listed(self):
+        self.assertEqual(sorted((row["Object"], row["Project/Repo"]) for row in folder_result["Objects"]),
+                         sorted([("AddressBook", "PAY/legacy"), ("AddressBook.Builder", "PAY/legacy"),
+            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-")]))
+
+    def test_kind_folder_and_reason(self):
+        found = self.objects()
+        self.assertEqual({name: row["Kind"] for name, row in found.items()}, {
+            "AddressBook": "Class", "AddressBook.Builder": "Class", "Status": "Enum",
+            "Rated": "Interface", "Upper": "Class", "Remote": "-"})
+        self.assertEqual({row["Found by"] for row in found.values()}, {"Model folder"})
+        self.assertEqual(found["Status"]["Folder"], "src/main/java/com/old/model/type")
+        self.assertEqual(found["Status"]["Implements"], "com.old.model.Rated")
+        self.assertEqual(found["Rated"]["Implements"], "java.io.Serializable")
+
+    def test_enum_and_interface_fields(self):
+        self.assertEqual([(row["Object"], row["Field"], row["Type"], row["Modifiers"])
+                          for row in folder_result["Fields"] if row["Object"] in ("Status", "Rated")], [
+            ("Rated", "MAX", "int", "static"), ("Status", "code", "int", "private final"),
+            ("Status", "OPEN", "Status", "static enum constant"),
+            ("Status", "CLOSED", "Status", "static enum constant")])
+        self.assertEqual(self.objects()["Status"]["Fields"], 1)
+
+    def test_usage_is_searched_outside_the_folder_too(self):
+        self.assertEqual({(row["Object"], row["Class.function"], row["Used as"])
+                          for row in folder_result["Usage"]}, {
+            ("Status", "ModelHelper.run", "Parameter"), ("Rated", "Status (class)", "Implements"),
+            ("AddressBook.Builder", "ModelHelper.run", "Created with new"),
+            ("Remote", "ModelHelper.remote (field)", "Field")})
+
+    def test_only_unused_objects_are_reported_as_unused(self):
+        # AddressBook is used through AddressBook.Builder.
+        self.assertEqual([row["Object"] for row in folder_result["Findings"]
+                          if row["Finding"] == "No usage found"], ["Upper"])
+
+    def test_repositories_without_a_model_folder_are_shown(self):
+        self.assertRegex(folder_console, r"No objects found in 6 repositories .*CRM/core, PAY/billing")
 
 
 class ReadingFields(AnalyzerTest):
@@ -589,10 +678,10 @@ class Findings(AnalyzerTest):
         self.assertEqual(self.found("Same name, different fields"),
                          {("CustomerDto", "PAY/billing"), ("CustomerDto", "CRM/core")})
         self.assertEqual(self.found("No usage found"), {
-            ("Money", "PAY/billing"), ("Plain", "PAY/billing"), ("Customer", "CRM/core"),
+            ("Money", "PAY/billing"), ("Customer", "CRM/core"),       # Plain.Inner is used, so not Plain
             ("RedDto", "PAY/common"), ("BlueDto", "PAY/common"), ("SixVo", "CRM/core"),
             ("FiveVo", "CRM/core"), ("Shipment", "PAY/common"), ("Refund", "PAY/billing"),
-            ("Parcel", "PAY/common"), ("Lead", "CRM/core"), ("Ticket", "CRM/core")})
+            ("Upper", "PAY/legacy"), ("Parcel", "PAY/common"), ("Lead", "CRM/core"), ("Ticket", "CRM/core")})
         self.assertEqual(self.found("Large object"),
                          {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing"),
                           ("SixVo", "CRM/core"), ("FiveVo", "CRM/core")})
@@ -608,7 +697,7 @@ class RunningTheQueue(AnalyzerTest):
     def test_scan_log_shows_every_repository(self):
         self.assertEqual({row["Project/Repo"]: row["Status"] for row in result["Scan log"]}, {
             "PAY/common": "Scanned", "PAY/billing": "Scanned", "PAY/dup1": "Scanned",
-            "PAY/dup2": "Scanned", "PAY/empty": "Scanned", "CRM/core": "Scanned",
+            "PAY/dup2": "Scanned", "PAY/empty": "Scanned", "PAY/legacy": "Scanned", "CRM/core": "Scanned",
             "CRM/nomaster": "Failed", "MISSING": "Failed"})
         self.assertIn("master not found", self.one("Scan log", "CRM/nomaster")["Detail"])
         self.assertIn("404", self.one("Scan log", "MISSING")["Detail"])

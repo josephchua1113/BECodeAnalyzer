@@ -36,7 +36,15 @@ PROJECTS = [
 
 BRANCH = "master"
 
-# --- How a data object is recognized (classes and records only) --------------
+# --- Which objects are listed ------------------------------------------------
+# Every class, record, enum and interface inside a folder with one of these names,
+# at any level (model/customer/Address.java counts). Upper or lower case is ignored.
+DATA_FOLDERS = ["model"]
+
+# True also lists classes and records outside those folders that match a rule below.
+INCLUDE_OBJECTS_OUTSIDE_FOLDERS = False
+
+# --- Rules for objects outside the folders -----------------------------------
 DATA_ANNOTATIONS = ["Entity", "Embeddable", "Document"]
 DATA_NAME_ENDINGS = ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"]
 # Classes that implement or extend a type whose name ends like this (Model,
@@ -348,6 +356,12 @@ def is_generated_path(path):
     return "target" in outside_source or "build" in outside_source
 
 
+def is_data_folder(parts):
+    """The matching DATA_FOLDERS name if one of these folder names is in the list."""
+    names = {part.lower() for part in parts}
+    return next((name for name in DATA_FOLDERS if name.lower() in names), None)
+
+
 def modifiers_of(node):
     """(keywords, [(annotation name, annotation text)])"""
     keywords, annotations = [], []
@@ -395,8 +409,17 @@ def read_fields(declaration, body):
                 suffix = "..."
             fields.append(field_record(text_of(name), one_line(type_node) + suffix, item,
                                        ["component", *keywords], annotations))
-    for item in children(body, "field_declaration"):
+    declarations = children(body, "field_declaration", "constant_declaration")
+    for constant in children(body, "enum_constant"):
+        fields.append(field_record(text_of(constant.child_by_field_name("name")),
+                                   text_of(declaration.child_by_field_name("name")), constant,
+                                   ["static", "enum constant"], modifiers_of(constant)[1]))
+    for block in children(body, "enum_body_declarations"):
+        declarations += children(block, "field_declaration")
+    for item in declarations:
         keywords, annotations = modifiers_of(item)
+        if item.type == "constant_declaration" and "static" not in keywords:
+            keywords.append("static")              # always the case in an interface
         type_text = one_line(item.child_by_field_name("type"))
         for declarator in item.children_by_field_name("declarator"):
             dimensions = declarator.child_by_field_name("dimensions")
@@ -558,7 +581,7 @@ def read_java_file(source, tree):
             owner = f"{context.owner}.{name}" if context.owner else name
             body = node.child_by_field_name("body")
             keywords, annotations = modifiers_of(node)
-            fields = read_fields(node, body) if kind in ("class_declaration", "record_declaration") else []
+            fields = read_fields(node, body)
             label, rules = matched_rules(TYPE_DECLARATIONS[kind], name, body, fields,
                                          annotations, imports)
             parent = node.child_by_field_name("superclass")
@@ -577,7 +600,7 @@ def read_java_file(source, tree):
                 "extends": bare_type_name(parent) if parent is not None else "",
                 "extends_text": one_line(parent) if parent is not None else "",
                 "extends_args": arguments, "interfaces": [name for name in interface_names if name], "type_vars": type_vars,
-                "implements": one_line(interfaces)[len("implements"):].strip() if interfaces else "",
+                "implements": one_line(listed).partition(" ")[2] if listed else "",
                 "ann": [text for _, text in annotations], "fields": fields,
                 "nested": bool(context.owner)})
             context = Context(full_name, owner, ("", line_of(node), False), "Referenced", "",
@@ -725,6 +748,7 @@ def index_checkout(folder, list_file, index_file):
         folder_path = shown.rpartition("/")[0]
         package_path = context["package"].replace(".", "/")
         context["root"] = folder_path.removesuffix(package_path) if package_path else folder_path
+        context["folder"] = is_data_folder(folder_path.split("/"))
         files.append({"path": shown, **context, "types": types, "references": references})
     with gzip.open(index_file, "wt", encoding="utf-8") as stream:
         # Two lines, so linking can load the types without the larger references.
@@ -802,7 +826,7 @@ def process_all(repos, run_folder):
 class JavaType:
     """One class, record, interface or enum found in source."""
     __slots__ = ("data", "file", "repo", "browse", "commit", "fqn", "functions", "elsewhere",
-                 "ambiguous", "fields", "chain", "group", "similar")
+                 "ambiguous", "fields", "chain", "group", "similar", "found_by")
 
     def __init__(self, data, file, result):
         self.data, self.file, self.fqn = data, file, data["fqn"]
@@ -810,9 +834,12 @@ class JavaType:
         self.functions, self.elsewhere, self.ambiguous = set(), set(), set()
         self.fields = self.chain = self.group = None
         self.similar = 0
+        self.found_by = ""             # why it is listed; empty means it is not
 
     name = property(lambda self: self.data["name"])
-    is_data_object = property(lambda self: bool(self.data["rules"]))
+    is_data_object = property(lambda self: bool(self.found_by))
+    kind = property(lambda self: self.data["label"] or self.data["java"].capitalize())
+    folder = property(lambda self: self.file["path"].rpartition("/")[0])
     location = property(lambda self: f"{self.file['path']}:{self.data['line']}")
 
     @property
@@ -846,6 +873,11 @@ class Linker:
                     self.types[data["fqn"]].append(JavaType(data, file, result))
         self.interfaces_without_source = set()
         self._apply_parent_rule()
+        for item in (item for group in self.types.values() for item in group):
+            if item.file["folder"]:
+                item.found_by = f"{item.file['folder'].capitalize()} folder"
+            elif INCLUDE_OBJECTS_OUTSIDE_FOLDERS:
+                item.found_by = "; ".join(item.data["rules"])
         self.data_objects = sorted(
             (item for group in self.types.values() for item in group if item.is_data_object),
             key=lambda item: (item.name.lower(), item.repo, item.location))
@@ -1009,10 +1041,10 @@ class Linker:
 
 
 class MissingObject:
-    """A name that matches the naming rule, but whose source was not found."""
+    """An object that the code uses, but whose source was not found."""
 
-    def __init__(self, name, full):
-        self.name = name
+    def __init__(self, name, full, found_by):
+        self.name, self.found_by = name, found_by
         self.package = full.rpartition(".")[0] if full else NOT_FOUND
         self.functions, self.elsewhere = set(), set()
         self.places = []
@@ -1062,13 +1094,18 @@ def link_usage(linker, results, write_row):
                 if name.split(".")[0] not in file["imports"]:
                     continue
                 shown, full = name.split(".")[0], file["imports"][name.split(".")[0]]
-            if not shown.endswith(tuple(DATA_NAME_ENDINGS)):
-                continue
             if full and any(full.startswith(p + ".") for p in IGNORED_LIBRARY_PACKAGES):
                 continue
-            if (shown, full) in linker.interfaces_without_source:
-                continue                        # a class implements it, so it holds no data
-            item = missing.setdefault((shown, full), MissingObject(shown, full))
+            in_folder = is_data_folder(full.split(".")[:-1]) if full else None
+            ending = next((e for e in DATA_NAME_ENDINGS if shown.endswith(e)), None)
+            if in_folder:                       # the package is the folder
+                found_by = f"{in_folder.capitalize()} folder"
+            elif (INCLUDE_OBJECTS_OUTSIDE_FOLDERS and ending
+                  and (shown, full) not in linker.interfaces_without_source):
+                found_by = f"Name ends with {ending}"
+            else:
+                continue
+            item = missing.setdefault((shown, full), MissingObject(shown, full, found_by))
             (item.functions if is_function else item.elsewhere).add(site)
             item.places.append((result["repo"], location, result, file["path"], line))
             if not full:
@@ -1215,7 +1252,16 @@ def find_facts(objects, pairs, linker, incomplete):
         for item in group if versions > 1 else []:
             others = [o for o in group if signature[id(o)] != signature[id(item)]]
             facts.append(("Same name, different fields", item, f"Differs from {listed(others)}"))
+    used_inside = set()                 # Customer.Builder being used also names Customer
     for item in objects:
+        if item.functions or item.elsewhere or item.ambiguous:
+            parts = item.name.split(".")
+            used_inside.update((item.repo, item.file["path"], ".".join(parts[:end]))
+                               for end in range(1, len(parts)))
+    for item in objects:
+        if (item.repo, item.file["path"], item.name) in used_inside and not (
+                item.functions or item.elsewhere or item.ambiguous):
+            continue
         if not (item.functions or item.elsewhere or item.ambiguous):
             facts.append(("No usage found", item, "Its name is not used outside itself in any "
                           "scanned repository." + note))
@@ -1251,8 +1297,8 @@ EXCEL_MAX_ROWS = 1_048_576
 EXCEL_MAX_LINKS = 65_000
 
 SHEETS = {
-    "Objects": [("Group", 8), ("Object", 32), ("Kind", 20), ("Matched rule", 38), ("Project/Repo", 26),
-                ("Package", 34), ("Inheritance", 40), ("Implements", 24), ("Fields", 9),
+    "Objects": [("Group", 8), ("Object", 32), ("Kind", 20), ("Found by", 26), ("Project/Repo", 26),
+                ("Package", 34), ("Folder", 44), ("Inheritance", 40), ("Implements", 24), ("Fields", 9),
                 ("Inherited fields", 10), ("Used in functions", 11), ("Used elsewhere", 11),
                 ("Unclear uses", 10), ("Same name in other repos", 13), ("Similar objects", 10),
                 ("File:line", 70)],
@@ -1376,11 +1422,11 @@ def write_objects(report, objects, missing):
         inherited = sum(1 for value in item.fields.values() if value[1] is not item)
         fill = GROUP_FILLS[item.group % 2] if item.group else None
         report.write("Objects", [
-            item.group, item.name, item.data["label"], "; ".join(item.data["rules"]), item.repo,
-            item.file["package"] or "(default)", " > ".join(item.chain), item.data["implements"],
+            item.group, item.name, item.kind, item.found_by, item.repo,
+            item.file["package"] or "(default)", item.folder, " > ".join(item.chain), item.data["implements"],
             len(item.fields), inherited, len(item.functions), len(item.elsewhere),
             len(item.ambiguous), len(repos_by_name[item.name]) - 1, item.similar, item.location],
-            fill, {15: item.link})
+            fill, {16: item.link})
     for item in missing:
         repo, location, result, path, line = item.places[0]
         detail = f"Source not found. Used at {repo} {location}"
@@ -1389,10 +1435,9 @@ def write_objects(report, objects, missing):
         if item.package == NOT_FOUND and item.wildcards:
             detail += ". Wildcard imports in those files: " + ", ".join(sorted(item.wildcards))
         report.write("Objects", [
-            None, item.name, NOT_FOUND, f"Name ends with {next(e for e in DATA_NAME_ENDINGS if item.name.endswith(e))}",
-            NOT_FOUND, item.package, NOT_FOUND, NOT_FOUND, None, None, len(item.functions),
+            None, item.name, NOT_FOUND, item.found_by, NOT_FOUND, item.package, NOT_FOUND, NOT_FOUND, NOT_FOUND, None, None, len(item.functions),
             len(item.elsewhere), None, None, None, detail],
-            None, {15: source_link(result["browse"], result["commit"], path, line)})
+            None, {16: source_link(result["browse"], result["commit"], path, line)})
 
 
 def write_fields(report, objects):
@@ -1442,6 +1487,10 @@ def show_problems(results, problems):
         log(f"WARNING: {len(failed)} could not be scanned, so their objects are missing:")
         for name, reason in failed:
             log(f"  {name}: {reason}")
+    without = [r["repo"] for r in results if r["status"] == "Scanned" and not r["stats"]["objects"]]
+    if without:
+        log(f"No objects found in {len(without)} repositories (looked in folders named "
+            f"{', '.join(DATA_FOLDERS)}): {', '.join(without)}")
     for result in results:
         count = len(result["stats"].get("syntax_errors", [])) + len(result["stats"].get("unreadable", []))
         if count:
@@ -1459,6 +1508,8 @@ def check_configuration():
         problems.append("BITBUCKET_URL must be the address of your Bitbucket")
     if not BITBUCKET_TOKEN or BITBUCKET_TOKEN == "PUT-YOUR-TOKEN-HERE":
         problems.append("BITBUCKET_TOKEN is not set")
+    if not DATA_FOLDERS and not INCLUDE_OBJECTS_OUTSIDE_FOLDERS:
+        problems.append("DATA_FOLDERS is empty")
     if not PROJECTS:
         problems.append("PROJECTS is empty")
     if not isinstance(PARALLEL_REPOS, int) or PARALLEL_REPOS < 1:

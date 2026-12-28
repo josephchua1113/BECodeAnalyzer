@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+work/
+data_objects.xlsx
+data_objects.json
+.env
+.claude/settings.local.json
