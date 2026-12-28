@@ -65,9 +65,13 @@ LARGE_OBJECT_FIELDS = 30    # objects with at least this many fields are reporte
 
 # --- What to leave out -------------------------------------------------------
 SKIP_TESTS = True
-SKIP_GENERATED = True
+SKIP_GENERATED = True       # not used inside DATA_FOLDERS: generated objects there are read
 # Classes from these packages are not listed when their source is not found.
 IGNORED_LIBRARY_PACKAGES = ["java", "javax", "jakarta", "org.springframework"]
+
+# --- Reading files -----------------------------------------------------------
+LEGACY_ENCODING = "cp1252"  # for files that are not UTF-8 or UTF-16, for example
+                            # "shift_jis", "gbk" or "cp1251"
 
 # --- Connection --------------------------------------------------------------
 CA_BUNDLE = ""              # path to a .pem file if Bitbucket uses an internal CA
@@ -77,6 +81,7 @@ GIT_TIMEOUT_MINUTES = 60    # per git command
 # END OF CONFIGURATION
 # =============================================================================
 
+import codecs
 import collections
 import gzip
 import heapq
@@ -329,6 +334,31 @@ def one_line(node):
     return " ".join(text_of(node).split())
 
 
+def type_text(node):
+    """A type as written, without comments and with [] closed up."""
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", text_of(node), flags=re.S)
+    return re.sub(r"\s*\[\s*\]", "[]", " ".join(text.split()))
+
+
+def decode_source(raw):
+    """File content as UTF-8 with plain line ends, which is what the parser needs."""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = raw.decode("utf-16", "replace")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode(LEGACY_ENCODING, "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\x1a")
+
+    def letter(match):                 # Java allows \u0061 in names; quotes etc. stay as written
+        character = chr(int(match.group(2), 16))
+        return match.group(1) + character if character.isalnum() else match.group()
+
+    text = re.sub(r"(?<!\\)((?:\\\\)*)\\u+([0-9a-fA-F]{4})", letter, text)
+    return text.encode("utf-8", "replace")
+
+
 def line_of(node):
     return node.start_point[0] + 1
 
@@ -407,7 +437,7 @@ def read_fields(declaration, body):
                 name = children(item, "variable_declarator")[0].child_by_field_name("name")
                 type_node = next(c for c in item.named_children if c.type != "modifiers")
                 suffix = "..."
-            fields.append(field_record(text_of(name), one_line(type_node) + suffix, item,
+            fields.append(field_record(text_of(name), type_text(type_node) + suffix, item,
                                        ["component", *keywords], annotations))
     declarations = children(body, "field_declaration", "constant_declaration")
     for constant in children(body, "enum_constant"):
@@ -420,13 +450,26 @@ def read_fields(declaration, body):
         keywords, annotations = modifiers_of(item)
         if item.type == "constant_declaration" and "static" not in keywords:
             keywords.append("static")              # always the case in an interface
-        type_text = one_line(item.child_by_field_name("type"))
+        declared_type = type_text(item.child_by_field_name("type"))
         for declarator in item.children_by_field_name("declarator"):
             dimensions = declarator.child_by_field_name("dimensions")
             fields.append(field_record(
                 text_of(declarator.child_by_field_name("name")),
-                type_text + (one_line(dimensions) if dimensions else ""),
+                declared_type + (type_text(dimensions) if dimensions else ""),
                 declarator, keywords, annotations))
+    # JPA, JAXB and Jackson also accept these annotations on the getter or setter.
+    accessors = {}
+    for method in children(body, "method_declaration"):
+        count = len(children(method.child_by_field_name("parameters"), "formal_parameter", "spread_parameter"))
+        accessors[text_of(method.child_by_field_name("name")), count] = [
+            text for name, text in modifiers_of(method)[1] if name != "Override"]
+    for field in fields:
+        if "static" not in field["mods"]:
+            for name in sorted(bean_methods(field["name"])):
+                place, count = ("setter", 1) if name.startswith("set") else ("getter", 0)
+                if not name.startswith("with"):
+                    field["ann"] = field["ann"] + [
+                        f"{text} (on {place})" for text in accessors.get((name, count), [])]
     return fields
 
 
@@ -716,11 +759,12 @@ def index_checkout(folder, list_file, index_file):
         if SKIP_TESTS and is_test_path(path):
             stats["tests_skipped"] += 1
             continue
-        if SKIP_GENERATED and is_generated_path(path):
+        data_folder = is_data_folder(shown.split("/")[:-1])
+        if SKIP_GENERATED and not data_folder and is_generated_path(path):
             stats["generated_skipped"] += 1
             continue
         try:
-            source = (Path(folder) / path).read_bytes().removeprefix(b"\xef\xbb\xbf")
+            source = decode_source((Path(folder) / path).read_bytes())
         except OSError as error:
             stats["unreadable"].append(f"{shown} ({error.strerror})")
             continue
@@ -737,7 +781,7 @@ def index_checkout(folder, list_file, index_file):
         if SKIP_TESTS and any(TEST_IMPORT.match(name) for name in imported):
             stats["tests_skipped"] += 1
             continue
-        if SKIP_GENERATED and any(re.match(r"@([\w.]+\.)?Generated\b", text)
+        if SKIP_GENERATED and not data_folder and any(re.match(r"@([\w.]+\.)?Generated\b", text)
                                   for item in types if not item["nested"] for text in item["ann"]):
             stats["generated_skipped"] += 1
             continue
@@ -748,7 +792,8 @@ def index_checkout(folder, list_file, index_file):
         folder_path = shown.rpartition("/")[0]
         package_path = context["package"].replace(".", "/")
         context["root"] = folder_path.removesuffix(package_path) if package_path else folder_path
-        context["folder"] = is_data_folder(folder_path.split("/"))
+        context["broken"] = tree.root_node.has_error
+        context["folder"] = data_folder
         files.append({"path": shown, **context, "types": types, "references": references})
     with gzip.open(index_file, "wt", encoding="utf-8") as stream:
         # Two lines, so linking can load the types without the larger references.
@@ -826,7 +871,8 @@ def process_all(repos, run_folder):
 class JavaType:
     """One class, record, interface or enum found in source."""
     __slots__ = ("data", "file", "repo", "browse", "commit", "fqn", "functions", "elsewhere",
-                 "ambiguous", "fields", "chain", "group", "similar", "found_by")
+                 "ambiguous", "fields", "chain", "group", "similar", "found_by",
+                 "notes")
 
     def __init__(self, data, file, result):
         self.data, self.file, self.fqn = data, file, data["fqn"]
@@ -834,6 +880,7 @@ class JavaType:
         self.functions, self.elsewhere, self.ambiguous = set(), set(), set()
         self.fields = self.chain = self.group = None
         self.similar = 0
+        self.notes = []                # why the list of fields may be incomplete
         self.found_by = ""             # why it is listed; empty means it is not
 
     name = property(lambda self: self.data["name"])
@@ -1004,26 +1051,47 @@ class Linker:
             return
         own = {field["name"]: (field, item, field["type"]) for field in item.data["fields"]
                if "static" not in field["mods"]}
-        chain = []
+        chain, notes = [], []
         if item.data["extends"]:
             parents, _ = self.resolve(item.data["extends"], item.data["scope"], item.file)
+            parents = [p for p in parents if p is not item and id(p) not in active]
             label = item.data["extends_text"]
-            if len(parents) == 1 and parents[0] is not item and id(parents[0]) not in active:
-                parent = parents[0]
+            for parent in parents:
                 self.load_fields(parent, active | {id(item)})
-                chain = [f"{label} [{parent.repo}]", *(parent.chain or [])]
-                variables, arguments = parent.data["type_vars"], item.data["extends_args"]
-                values = dict(zip(variables, arguments)) if len(variables) == len(arguments) else {}
-                for name, (field, origin, text) in (parent.fields or {}).items():
-                    if values:
-                        text = re.sub(r"\w+", lambda m: values.get(m.group(), m.group()), text)
-                    own.setdefault(name, (field, origin, text))
-            elif len(parents) > 1:
+            if len(parents) == 1:
+                chain = [f"{label} [{parents[0].repo}]", *(parents[0].chain or [])]
+                notes = list(parents[0].notes)
+            elif parents:
                 places = ", ".join(sorted({parent.repo for parent in parents}))
                 chain = [f"{label} [several sources: {places}]"]
             else:
                 chain = [f"{label} [{NOT_FOUND}]"]
+                notes = [f"Source of parent {label} not found, so its fields are not listed"]
+            inherited, differs = self._fields_of_parents(parents, item.data["extends_args"])
+            if differs:
+                notes.append(f"The sources of parent {label} differ in: {', '.join(differs)}")
+            for name, value in inherited.items():
+                own.setdefault(name, value)
+        if item.file["broken"]:
+            notes.insert(0, "The file has syntax errors, so fields can be missing or wrong")
+        item.notes = notes
         item.fields, item.chain = own, chain
+
+    @staticmethod
+    def _fields_of_parents(parents, arguments):
+        """(fields every possible parent has with the same type, names that differ)"""
+        versions = []
+        for parent in parents:
+            variables = parent.data["type_vars"]
+            values = dict(zip(variables, arguments)) if len(variables) == len(arguments) else {}
+            versions.append({name: (field, origin, re.sub(
+                r"\w+", lambda m: values.get(m.group(), m.group()), text) if values else text)
+                for name, (field, origin, text) in (parent.fields or {}).items()})
+        if not versions:
+            return {}, []
+        same = {name: value for name, value in versions[0].items()
+                if all(name in other and other[name][2] == value[2] for other in versions[1:])}
+        return same, sorted({name for version in versions for name in version} - same.keys())
 
     def references(self, results):
         """Yield every reference, one repository at a time to limit memory."""
@@ -1299,10 +1367,10 @@ EXCEL_MAX_LINKS = 65_000
 SHEETS = {
     "Objects": [("Group", 8), ("Object", 32), ("Kind", 20), ("Found by", 26), ("Project/Repo", 26),
                 ("Package", 34), ("Folder", 44), ("Inheritance", 40), ("Implements", 24), ("Fields", 9),
-                ("Inherited fields", 10), ("Used in functions", 11), ("Used elsewhere", 11),
+                ("Inherited fields", 10), ("Fields check", 44), ("Used in functions", 11), ("Used elsewhere", 11),
                 ("Unclear uses", 10), ("Same name in other repos", 13), ("Similar objects", 10),
                 ("File:line", 70)],
-    "Fields": [("Object", 32), ("Project/Repo", 26), ("Field", 26), ("Type", 30), ("Annotations", 50),
+    "Fields": [("Object", 32), ("Project/Repo", 26), ("Field", 26), ("JSON name", 26), ("Type", 30), ("Annotations", 50),
                ("Modifiers", 18), ("Declared or inherited", 36), ("File:line", 70)],
     "Usage": [("Object", 32), ("Defined in", 26), ("Used in repo", 26), ("Class.function", 48),
               ("Used as", 20), ("Type as written", 36), ("Times", 8), ("File:line", 70)],
@@ -1413,6 +1481,19 @@ class Report:
             return other
 
 
+def check_fields(item):
+    """Why an object has no fields, or why some can be missing. Empty if all is known."""
+    notes = list(item.notes)
+    if not item.fields and not notes:
+        if item.data["fields"]:
+            notes.append("Only constants (static fields)")
+        elif item.data["java"] == "interface":
+            notes.append("An interface has methods, not fields")
+        else:
+            notes.append("No fields in the source of this class")
+    return "; ".join(notes)
+
+
 def write_objects(report, objects, missing):
     repos_by_name = collections.defaultdict(set)
     for item in objects:
@@ -1424,9 +1505,9 @@ def write_objects(report, objects, missing):
         report.write("Objects", [
             item.group, item.name, item.kind, item.found_by, item.repo,
             item.file["package"] or "(default)", item.folder, " > ".join(item.chain), item.data["implements"],
-            len(item.fields), inherited, len(item.functions), len(item.elsewhere),
+            len(item.fields), inherited, check_fields(item), len(item.functions), len(item.elsewhere),
             len(item.ambiguous), len(repos_by_name[item.name]) - 1, item.similar, item.location],
-            fill, {16: item.link})
+            fill, {17: item.link})
     for item in missing:
         repo, location, result, path, line = item.places[0]
         detail = f"Source not found. Used at {repo} {location}"
@@ -1435,9 +1516,27 @@ def write_objects(report, objects, missing):
         if item.package == NOT_FOUND and item.wildcards:
             detail += ". Wildcard imports in those files: " + ", ".join(sorted(item.wildcards))
         report.write("Objects", [
-            None, item.name, NOT_FOUND, item.found_by, NOT_FOUND, item.package, NOT_FOUND, NOT_FOUND, NOT_FOUND, None, None, len(item.functions),
+            None, item.name, NOT_FOUND, item.found_by, NOT_FOUND, item.package, NOT_FOUND, NOT_FOUND,
+            NOT_FOUND, None, None, "Source not found", len(item.functions),
             len(item.elsewhere), None, None, None, detail],
-            None, {16: source_link(result["browse"], result["commit"], path, line)})
+            None, {17: source_link(result["browse"], result["commit"], path, line)})
+
+
+def json_name(annotations):
+    """The name given in @JsonProperty. '-' if it is there but not as plain text, for
+    example a constant. Empty without the annotation or when it sets no name."""
+    for text in annotations:
+        text = re.sub(r" \(on [gs]etter\)$", "", text)
+        match = re.match(r"@(?:[\w.]+\.)?JsonProperty\b\s*(?:\((.*)\))?", text)
+        if match and match.group(1):
+            value = match.group(1).strip()
+            literal = re.fullmatch(r'"((?:\\.|[^"\\])*)"', value) or re.search(
+                r'\bvalue\s*=\s*"((?:\\.|[^"\\])*)"\s*(?:,|$)', value)
+            if literal:
+                return literal.group(1)
+            if not re.match(r"\w+\s*=", value) or re.search(r"\bvalue\s*=", value):
+                return NOT_FOUND
+    return ""
 
 
 def write_fields(report, objects):
@@ -1448,9 +1547,9 @@ def write_fields(report, objects):
             mods = " ".join(m for m in field["mods"] if m != "component")
             source = "Declared" if origin is item else f"Inherited from {origin.name} [{origin.repo}]"
             report.write("Fields", [
-                item.name, item.repo, field["name"], type_text, " ".join(field["ann"]), mods, source,
+                item.name, item.repo, field["name"], json_name(field["ann"]), type_text, " ".join(field["ann"]), mods, source,
                 f"{origin.file['path']}:{field['line']}"],
-                None, {7: source_link(origin.browse, origin.commit, origin.file["path"], field["line"])})
+                None, {8: source_link(origin.browse, origin.commit, origin.file["path"], field["line"])})
 
 
 def write_compare(report, pairs):
@@ -1510,6 +1609,10 @@ def check_configuration():
         problems.append("BITBUCKET_TOKEN is not set")
     if not DATA_FOLDERS and not INCLUDE_OBJECTS_OUTSIDE_FOLDERS:
         problems.append("DATA_FOLDERS is empty")
+    try:
+        codecs.lookup(LEGACY_ENCODING)
+    except LookupError:
+        problems.append(f"LEGACY_ENCODING is not a known encoding: {LEGACY_ENCODING}")
     if not PROJECTS:
         problems.append("PROJECTS is empty")
     if not isinstance(PARALLEL_REPOS, int) or PARALLEL_REPOS < 1:

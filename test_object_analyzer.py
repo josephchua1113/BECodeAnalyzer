@@ -63,6 +63,93 @@ TEST_SETTINGS = {
 # The Java code that is analyzed: {repository: {path: source}}
 # =============================================================================
 
+# A generated class as it is found in real code.
+USER_PROFILE = """\
+package com.example.backend.model;
+
+import jakarta.annotation.Generated;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter
+@Setter
+@Generated(
+    value = "com.example.generator.ModelGenerator",
+    date = "2026-12-28T17:05:00+08:00",
+    comments = "Generated sample backend DTO class"
+)
+public class UserProfile implements ApiDataModel {
+
+    private Long id;
+    private String username;
+    private String email;
+    private boolean active;
+
+    // Default constructor (required by frameworks like Jackson/JPA)
+    public UserProfile() {
+    }
+
+    public UserProfile(Long id, String username, String email, boolean active) {
+        this.id = id;
+        this.username = username;
+        this.email = email;
+        this.active = active;
+    }
+
+    // Implement any required methods from ApiDataModel here if it is not a marker interface
+}
+"""
+
+# The same with an annotation on every field.
+USER_PROFILE_JSON = """\
+package com.example.backend.model;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.annotation.Generated;
+import jakarta.validation.Valid;
+import lombok.Getter;
+import lombok.Setter;
+
+@Getter
+@Setter
+@Generated(
+    value = "com.example.generator.ModelGenerator",
+    date = "2026-12-28T17:07:00+08:00",
+    comments = "Generated sample backend DTO class"
+)
+public class UserProfile implements ApiDataModel {
+
+    @Valid
+    @JsonProperty("id")
+    private Long id;
+
+    @Valid
+    @JsonProperty("username")
+    private String username;
+
+    @Valid
+    @JsonProperty("email")
+    private String email;
+
+    @Valid
+    @JsonProperty("active")
+    private boolean active;
+
+    // Default constructor (required by frameworks like Jackson/JPA)
+    public UserProfile() {
+    }
+
+    public UserProfile(Long id, String username, String email, boolean active) {
+        this.id = id;
+        this.username = username;
+        this.email = email;
+        this.active = active;
+    }
+
+    // Implement any required methods from ApiDataModel here if it is not a marker interface
+}
+"""
+
 REPOSITORIES = {
     "PAY/common": {
         "src/main/java/com/x/common/BaseDto.java": """
@@ -197,14 +284,52 @@ REPOSITORIES = {
                 Remote remote;
                 void run(Status status) { new AddressBook.Builder(); }
             }""",
+        "src/main/java/com/example/backend/model/UserProfile.java": USER_PROFILE,
+        "src/main/java/com/example/backend/ProfileService.java": """
+            package com.example.backend;
+            import com.example.backend.model.UserProfile;
+            class ProfileService { String name(UserProfile profile) { return profile.getUsername(); } }""",
+        "build/generated/com/old/model/FromTool.java":
+            "package com.old.model; public class FromTool { private int made; }",
+        # Files that are not plain UTF-8 with normal line ends.
+        "src/main/java/com/old/model/Latin.java":
+            "package com.old.model; class Latin { /* caf\xe9 */ String pr\xe9nom; }".encode("cp1252"),
+        "src/main/java/com/old/model/Wide.java":
+            "package com.old.model; class Wide { String wide; }".encode("utf-16"),
+        "src/main/java/com/old/model/OldMac.java":
+            b"package com.old.model;\r// comment\rclass OldMac {\r  // name\r  String mac;\r}\r",
+        "src/main/java/com/old/model/Escaped.java":
+            b"package com.old.model; class Escaped { String \\u0061bc = \"\\u0022\"; }",
+        # Annotations on the getter, and comments and spaces inside types.
+        "src/main/java/com/old/model/Getters.java": """
+            package com.old.model;
+            class Getters {
+                private String code; private java.util.Map<String/*key*/, Long> map; private byte [ ] raw [];
+                @Column(name = "CODE") public String getCode() { return code; }
+                @JsonProperty("from_setter") public void setMap(java.util.Map<String, Long> map) { }
+                @JsonProperty(value = "the_raw", required = true) String jsonA;
+                @com.fasterxml.jackson.annotation.JsonProperty(Names.B) String jsonB;
+                @JsonProperty(required = true) String jsonC;
+                @JsonProperty String jsonD;
+            }""",
+        # The parent has two sources that agree on "same" only.
+        "src/main/java/com/old/model/Child.java":
+            "package com.old.model; class Child extends com.dup.Parent { String own; }",
+        "src/main/java/com/old/model/Orphan.java":
+            "package com.old.model; class Orphan extends com.z.external.Base { String own; }",
         "src/test/java/com/old/model/Fake.java": "package com.old.model; class Fake { int a; }",
     },
-    "PAY/dup1": {"src/main/java/com/dup/SharedDto.java":
+    "PAY/dup1": {"src/main/java/com/dup/Parent.java":
+                 "package com.dup; public class Parent { String same; int other; void run() { } }",
+                 "src/main/java/com/dup/SharedDto.java":
                  "package com.dup; public class SharedDto { public int a; public String b; public String c; }"},
-    "PAY/dup2": {"src/main/java/com/dup/SharedDto.java":
+    "PAY/dup2": {"src/main/java/com/dup/Parent.java":
+                 "package com.dup; public class Parent { String same; long other; void run() { } }",
+                 "src/main/java/com/dup/SharedDto.java":
                  "package com.dup; public class SharedDto { public int a; public String b; public String c; }"},
     "PAY/empty": {"README.md": "no Java here"},
     "CRM/core": {
+        "src/main/java/com/example/backend/model/UserProfile.java": USER_PROFILE_JSON,
         "src/main/java/com/x/crm/CustomerDto.java": """
             package com.x.crm;
             public class CustomerDto {
@@ -249,6 +374,7 @@ REPOSITORIES = {
     "CRM/nomaster": {"A.java": "class ADto { int a; }"},
 }
 
+MORE_IN_FOLDER = ("UserProfile", "Latin", "Wide", "OldMac", "Escaped", "Getters", "Child", "Orphan", "FromTool")
 NOT_SCANNED = ("FakeDto", "JunitDto", "PathDto", "MarkedDto")
 
 
@@ -358,7 +484,7 @@ def create_repositories(source_folder, git_folder):
         place = source_folder / name
         for path, text in files.items():
             (place / path).parent.mkdir(parents=True, exist_ok=True)
-            (place / path).write_text(text)
+            (place / path).write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         git("init", "-b", "main" if name.endswith("nomaster") else "master", place)
         git("-C", place, "add", "-A", "-f")
         git("-C", place, "commit", "-m", "test")
@@ -461,7 +587,8 @@ class FindingObjects(AnalyzerTest):
             ("Refund", "PAY/billing"), ("Lead", "CRM/core"), ("Ticket", "CRM/core"), ("AddressDto", "-"),
             ("Parcel", "PAY/common"), ("BaseModel", "-"),
             ("AddressBook", "PAY/legacy"), ("AddressBook.Builder", "PAY/legacy"),
-            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-")]))
+            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-"),
+            *((name, "PAY/legacy") for name in MORE_IN_FOLDER), ("UserProfile", "CRM/core")]))
 
     def test_matched_rules(self):
         self.assertEqual(self.one("Objects", Object="Order")["Found by"],
@@ -514,11 +641,12 @@ class ModelFolderOnly(unittest.TestCase):
     def test_everything_in_a_model_folder_and_nothing_else_is_listed(self):
         self.assertEqual(sorted((row["Object"], row["Project/Repo"]) for row in folder_result["Objects"]),
                          sorted([("AddressBook", "PAY/legacy"), ("AddressBook.Builder", "PAY/legacy"),
-            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-")]))
+            ("Status", "PAY/legacy"), ("Rated", "PAY/legacy"), ("Upper", "PAY/legacy"), ("Remote", "-"),
+            *((name, "PAY/legacy") for name in MORE_IN_FOLDER), ("UserProfile", "CRM/core")]))
 
     def test_kind_folder_and_reason(self):
         found = self.objects()
-        self.assertEqual({name: row["Kind"] for name, row in found.items()}, {
+        self.assertEqual({name: row["Kind"] for name, row in found.items() if name not in MORE_IN_FOLDER}, {
             "AddressBook": "Class", "AddressBook.Builder": "Class", "Status": "Enum",
             "Rated": "Interface", "Upper": "Class", "Remote": "-"})
         self.assertEqual({row["Found by"] for row in found.values()}, {"Model folder"})
@@ -539,15 +667,64 @@ class ModelFolderOnly(unittest.TestCase):
                           for row in folder_result["Usage"]}, {
             ("Status", "ModelHelper.run", "Parameter"), ("Rated", "Status (class)", "Implements"),
             ("AddressBook.Builder", "ModelHelper.run", "Created with new"),
-            ("Remote", "ModelHelper.remote (field)", "Field")})
+            ("Remote", "ModelHelper.remote (field)", "Field"),
+            ("UserProfile", "ProfileService.name", "Parameter")})
 
     def test_only_unused_objects_are_reported_as_unused(self):
         # AddressBook is used through AddressBook.Builder.
         self.assertEqual([row["Object"] for row in folder_result["Findings"]
-                          if row["Finding"] == "No usage found"], ["Upper"])
+                          if row["Finding"] == "No usage found"
+                          and row["Object"] not in MORE_IN_FOLDER], ["Upper"])
+
+    def fields(self, name):
+        return {row["Field"]: row["Type"] for row in folder_result["Fields"] if row["Object"] == name}
+
+    def test_generated_class_in_a_model_folder_is_read(self):
+        self.assertEqual(self.fields("UserProfile"),
+                         {"id": "Long", "username": "String", "email": "String", "active": "boolean"})
+        row = next(row for row in folder_result["Objects"]
+                   if (row["Object"], row["Project/Repo"]) == ("UserProfile", "PAY/legacy"))
+        self.assertEqual((row["Project/Repo"], row["Fields"], row["Implements"], row["Fields check"]),
+                         ("PAY/legacy", 4, "ApiDataModel", ""))
+        self.assertEqual(self.fields("FromTool"), {"made": "int"})
+
+    def test_annotated_fields_and_json_names(self):
+        self.assertEqual([(row["Field"], row["JSON name"], row["Type"], row["Annotations"])
+                          for row in folder_result["Fields"]
+                          if (row["Object"], row["Project/Repo"]) == ("UserProfile", "CRM/core")], [
+            ("id", "id", "Long", '@Valid @JsonProperty("id")'),
+            ("username", "username", "String", '@Valid @JsonProperty("username")'),
+            ("email", "email", "String", '@Valid @JsonProperty("email")'),
+            ("active", "active", "boolean", '@Valid @JsonProperty("active")')])
+        self.assertEqual({row["Field"]: row["JSON name"] for row in folder_result["Fields"]
+                          if row["Object"] == "Getters"}, {
+            "code": "", "map": "from_setter", "raw": "", "jsonA": "the_raw",
+            "jsonB": "-", "jsonC": "", "jsonD": ""})       # jsonB is named by a constant
+
+    def test_files_with_other_encodings_and_line_ends(self):
+        self.assertEqual([self.fields(name) for name in ("Latin", "Wide", "OldMac", "Escaped")],
+                         [{"pr\xe9nom": "String"}, {"wide": "String"}, {"mac": "String"}, {"abc": "String"}])
+        self.assertTrue(self.objects()["OldMac"]["File:line"].endswith("OldMac.java:3"))
+
+    def test_types_and_getter_annotations(self):
+        found = self.fields("Getters")
+        self.assertEqual((found["code"], found["map"], found["raw"]),
+                         ("String", "java.util.Map<String , Long>", "byte[][]"))
+        self.assertEqual([row["Annotations"] for row in folder_result["Fields"] if row["Field"] == "code"
+                          and row["Object"] == "Getters"], ['@Column(name = "CODE") (on getter)'])
+
+    def test_fields_check_says_what_is_not_known(self):
+        found = self.objects()
+        self.assertEqual(self.fields("Child"), {"own": "String", "same": "String"})
+        self.assertEqual({name: found[name]["Fields check"] for name in (
+            "Child", "Orphan", "Rated", "Upper", "Remote", "Status")}, {
+            "Child": "The sources of parent com.dup.Parent differ in: other",
+            "Orphan": "Source of parent com.z.external.Base not found, so its fields are not listed",
+            "Rated": "Only constants (static fields)", "Upper": "No fields in the source of this class",
+            "Remote": "Source not found", "Status": ""})
 
     def test_repositories_without_a_model_folder_are_shown(self):
-        self.assertRegex(folder_console, r"No objects found in 6 repositories .*CRM/core, PAY/billing")
+        self.assertRegex(folder_console, r"No objects found in 5 repositories .*PAY/billing, PAY/common")
 
 
 class ReadingFields(AnalyzerTest):
@@ -642,7 +819,8 @@ class ComparingObjects(AnalyzerTest):
                 groups.setdefault(row["Group"], set()).add((row["Object"], row["Project/Repo"]))
         self.assertEqual(sorted(map(sorted, groups.values())), [
             [("CustomerDto", "CRM/core"), ("CustomerDto", "PAY/billing")],
-            [("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2")]])
+            [("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2")],
+            [("UserProfile", "CRM/core"), ("UserProfile", "PAY/legacy")]])
 
     def test_fast_pair_search_finds_the_same_as_comparing_everything(self):
         names = "abcdefgh"
@@ -674,14 +852,18 @@ class Findings(AnalyzerTest):
         return {(row["Object"], row["Project/Repo"]) for row in rows("Findings", Finding=finding)}
 
     def test_findings(self):
-        self.assertEqual(self.found("Exact duplicate"), {("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2")})
+        self.assertEqual(self.found("Exact duplicate"), {
+            ("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2"),
+            ("UserProfile", "CRM/core"), ("UserProfile", "PAY/legacy")})
         self.assertEqual(self.found("Same name, different fields"),
                          {("CustomerDto", "PAY/billing"), ("CustomerDto", "CRM/core")})
         self.assertEqual(self.found("No usage found"), {
             ("Money", "PAY/billing"), ("Customer", "CRM/core"),       # Plain.Inner is used, so not Plain
             ("RedDto", "PAY/common"), ("BlueDto", "PAY/common"), ("SixVo", "CRM/core"),
             ("FiveVo", "CRM/core"), ("Shipment", "PAY/common"), ("Refund", "PAY/billing"),
-            ("Upper", "PAY/legacy"), ("Parcel", "PAY/common"), ("Lead", "CRM/core"), ("Ticket", "CRM/core")})
+            ("Upper", "PAY/legacy"), ("Parcel", "PAY/common"), ("Lead", "CRM/core"), ("Ticket", "CRM/core"),
+            *((name, "PAY/legacy") for name in MORE_IN_FOLDER if name != "UserProfile"),
+            ("UserProfile", "CRM/core")})
         self.assertEqual(self.found("Large object"),
                          {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing"),
                           ("SixVo", "CRM/core"), ("FiveVo", "CRM/core")})
