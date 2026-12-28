@@ -11,7 +11,7 @@ It only reads. Nothing is pushed or changed in Bitbucket, and the only server it
 contacts is BITBUCKET_URL (and the clone address that server returns).
 
 Setup:  Python 3.10+, git 2.31+
-        pip install tree-sitter tree-sitter-java openpyxl
+        python -m pip install tree-sitter tree-sitter-java openpyxl
 Run:    python object_analyzer.py
 """
 
@@ -42,7 +42,12 @@ DATA_NAME_ENDINGS = ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"]
 INCLUDE_RECORDS = True
 INCLUDE_FIELD_AND_ACCESSOR_CLASSES = True         # only fields + getters/setters
 
-# --- When two objects are flagged as similar ---------------------------------
+# --- Compare tab -------------------------------------------------------------
+COMPARE_MORE_THAN_FIELDS = 5     # lists every two objects that share more fields than this
+MAX_COMPARE_ROWS = 500_000       # if there are more, those sharing the most fields are kept
+
+# --- When objects are highlighted as a group in the Objects tab --------------
+# The same name, or similar fields:
 SIMILARITY_PERCENT = 70     # shared field names / all field names of both objects
 MIN_SHARED_FIELDS = 3       # fewer shared fields than this is not flagged
 LARGE_OBJECT_FIELDS = 30    # objects with at least this many fields are reported
@@ -63,10 +68,12 @@ GIT_TIMEOUT_MINUTES = 60    # per git command
 
 import collections
 import gzip
+import heapq
 import json
 import math
 import multiprocessing
 import os
+import platform
 import re
 import shutil
 import ssl
@@ -90,8 +97,17 @@ try:
     from openpyxl.utils import get_column_letter
     from tree_sitter import Language, Parser
 except ImportError as error:
-    sys.exit(f"Missing package: {error.name}\n"
-             "Run: pip install tree-sitter tree-sitter-java openpyxl")
+    broken = not isinstance(error, ModuleNotFoundError) or "." in (error.name or "")
+    sys.exit(
+        f"Cannot load a required package: {error}\n\n"
+        + ("The package is installed, but its compiled part does not work with this Python.\n"
+           "This happens when it was installed by another Python version or copied from another\n"
+           "computer. Reinstall it with the same Python that runs this file:\n"
+           if broken else "Install the packages with the same Python that runs this file:\n")
+        + f'\n  "{sys.executable}" -m pip install --force-reinstall --no-cache-dir '
+          "--only-binary :all: tree-sitter tree-sitter-java openpyxl\n\n"
+        + f"Python {sys.version.split()[0]}, {platform.system()} {platform.machine()}, "
+          f"{sys.maxsize.bit_length() + 1}-bit")
 
 NOT_FOUND = "-"
 
@@ -738,7 +754,7 @@ def process_repository(repo, number, run_folder, stop):
                 worker.terminate()
         if worker.exitcode:
             raise AnalyzerError(f"Reading the Java code stopped with exit code {worker.exitcode}; "
-                                "see the console output")
+                                "see the messages above")
         result["status"], result["index"] = "Scanned", index_file
         if not java_files:
             result["detail"] = "No Java files"
@@ -1043,29 +1059,54 @@ def compare(first, second):
             "overlap": len(shared) / union if union else None}
 
 
-def candidate_pairs(objects, threshold):
-    """Pairs that can reach the threshold, without comparing every object with
-    every other (prefix filtering on the rarest field names)."""
+def candidate_pairs(objects, needed_for):
+    """Pairs that can share enough fields, without comparing every object with
+    every other (prefix filtering on the rarest field names). needed_for(size) is
+    the number of fields an object of that size must share."""
     frequency = collections.Counter(name for item in objects for name in item.fields)
-    order = sorted((i for i, item in enumerate(objects) if len(item.fields) >= MIN_SHARED_FIELDS),
-                   key=lambda i: len(objects[i].fields))
+    order = sorted(range(len(objects)), key=lambda i: len(objects[i].fields))
     index = collections.defaultdict(list)
     for i in order:
+        size = len(objects[i].fields)
+        needed = needed_for(size)
+        if needed > size:
+            continue
         names = sorted(objects[i].fields, key=lambda name: (frequency[name], name))
-        size = len(names)
-        needed = max(1, math.ceil(threshold * size - 1e-9))
         seen = set()
         for name in names[:size - needed + 1]:
-            for j in index[name]:
-                if j not in seen and len(objects[j].fields) >= needed:
-                    seen.add(j)
+            seen.update(j for j in index[name] if len(objects[j].fields) >= needed)
             index[name].append(i)
         for j in seen:
             yield min(i, j), max(i, j)
 
 
+def similar_enough(size):
+    """Shared fields an object of this size needs to reach SIMILARITY_PERCENT."""
+    return max(1, MIN_SHARED_FIELDS, math.ceil(SIMILARITY_PERCENT / 100 * size - 1e-9))
+
+
+def pairs_to_compare(objects):
+    """Every two objects that share more than COMPARE_MORE_THAN_FIELDS fields, most
+    shared first. Returns (pairs, number left out because of MAX_COMPARE_ROWS)."""
+    minimum = COMPARE_MORE_THAN_FIELDS + 1
+
+    def matches():
+        for i, j in candidate_pairs(objects, lambda size: minimum):
+            a, b = objects[i].fields, objects[j].fields
+            names = a.keys() & b.keys()
+            if len(names) >= minimum:
+                shared = sum(1 for name in names if a[name][1] is not b[name][1])
+                if shared >= minimum:
+                    counter[0] += 1
+                    yield -shared, i, j
+
+    counter = [0]
+    kept = heapq.nsmallest(MAX_COMPARE_ROWS, matches())
+    return [(objects[i], objects[j]) for _, i, j in kept], counter[0] - len(kept)
+
+
 def find_similar(objects):
-    """Flagged pairs, each with its reason. Sets group and similar on the objects."""
+    """Pairs with the same name or similar fields. Sets group and similar on the objects."""
     threshold = SIMILARITY_PERCENT / 100
     by_name = collections.defaultdict(list)
     for index, item in enumerate(objects):
@@ -1073,13 +1114,10 @@ def find_similar(objects):
     same_name = {(i, j) for group in by_name.values() for n, i in enumerate(group)
                  for j in group[n + 1:]}
     pairs = []
-    for i, j in same_name.union(candidate_pairs(objects, threshold)):
+    for i, j in same_name.union(candidate_pairs(objects, similar_enough)):
         pair = compare(objects[i], objects[j])
-        reasons = ["Same name"] if (i, j) in same_name else []
-        if (pair["overlap"] or 0) >= threshold - 1e-9 and len(pair["shared"]) >= MIN_SHARED_FIELDS:
-            reasons.append("Similar fields")
-        if reasons:
-            pair["reason"] = " + ".join(reasons)
+        if (i, j) in same_name or ((pair["overlap"] or 0) >= threshold - 1e-9
+                                   and len(pair["shared"]) >= MIN_SHARED_FIELDS):
             pairs.append((i, j, pair))
 
     leader = list(range(len(objects)))
@@ -1099,13 +1137,13 @@ def find_similar(objects):
     for i, item in enumerate(objects):
         if item.similar:
             item.group = numbers.setdefault(find(i), len(numbers) + 1)
-    pairs.sort(key=lambda p: (p[2]["first"].group, -(p[2]["overlap"] or 0), p[0], p[1]))
+    pairs.sort(key=lambda p: p[:2])
     return [pair for _, _, pair in pairs]
 
 
 def find_facts(objects, pairs, linker, incomplete):
     """Measurable facts only: no advice and no judgement."""
-    note = " Some code could not be read, see Scan log." if incomplete else ""
+    note = " Some code could not be read, see Scan log in the JSON file." if incomplete else ""
     twins, by_name = collections.defaultdict(list), collections.defaultdict(list)
     signature = {}
     for item in objects:
@@ -1176,16 +1214,12 @@ SHEETS = {
                ("Modifiers", 18), ("Declared or inherited", 36), ("File:line", 70)],
     "Usage": [("Object", 32), ("Defined in", 26), ("Used in repo", 26), ("Class.function", 48),
               ("Used as", 20), ("Type as written", 36), ("Times", 8), ("File:line", 70)],
-    "Compare": [("Group", 8), ("Object A", 30), ("Repo A", 24), ("Object B", 30), ("Repo B", 24),
-                ("Why flagged", 26), ("Overlap", 9), ("Shared fields", 9), ("Shared field names", 40),
+    "Compare": [("Object A", 30), ("Repo A", 24), ("Object B", 30), ("Repo B", 24),
+                ("Shared fields", 9), ("Overlap", 9), ("Shared field names", 40),
                 ("Only in A", 34), ("Only in B", 34), ("Type conflicts", 40),
                 ("From same parent", 24), ("Location A", 60), ("Location B", 60)],
     "Findings": [("Finding", 32), ("Object", 32), ("Project/Repo", 26), ("Group", 8), ("Detail", 90),
                  ("File:line", 70)],
-    "Scan log": [("Project/Repo", 30), ("Status", 10), ("Commit", 42), ("Java files", 9), ("Scanned", 9),
-                 ("Tests skipped", 9), ("Generated skipped", 10), ("Data objects", 9),
-                 ("Files with syntax errors", 11), ("Files not read", 9), ("Seconds", 9), ("Detail", 100)],
-    "About": [("Item", 34), ("Explanation", 130)],
 }
 
 
@@ -1220,7 +1254,7 @@ class Report:
                        if list(SHEETS).index(t) <= list(SHEETS).index(title))
         sheet = self.book.create_sheet(name, position)
         self.pages[title].append(sheet)
-        sheet.freeze_panes = "A2" if title in ("Scan log", "About") else "C2"
+        sheet.freeze_panes = "C2"
         for index, (_, width) in enumerate(SHEETS[title], 1):
             sheet.column_dimensions[get_column_letter(index)].width = width
         header = []
@@ -1232,8 +1266,8 @@ class Report:
         sheet.append(header)
         self.rows[title], self.links[title] = 1, 0
 
-    def write(self, title, values, fill=None, links=None, percent=None, extra=None):
-        """links: {column index: address}; extra: values that only the JSON gets."""
+    def write(self, title, values, fill=None, links=None, percent=None):
+        """links: {column index: address}"""
         if self.rows[title] >= EXCEL_MAX_ROWS:
             self._add_page(title)
         sheet = self.pages[title][-1]
@@ -1254,10 +1288,10 @@ class Report:
                 cells[index] = cell
         sheet.append(cells)
         self.rows[title] += 1
-        self.totals[title] += 1
-        self._json_row(title, dict(zip((label for label, _ in SHEETS[title]), values), **(extra or {})))
+        self.write_json(title, dict(zip((label for label, _ in SHEETS[title]), values)))
 
-    def _json_row(self, title, row):
+    def write_json(self, title, row):
+        self.totals[title] += 1
         if title != self.section:
             self.json.write(("\n]," if self.section else "") + f"\n{json.dumps(title)}: [\n")
             self.section = title
@@ -1268,7 +1302,7 @@ class Report:
 
     def save(self, path):
         self.json.write("\n]")
-        for title in SHEETS:
+        for title in [*SHEETS, "Scan log"]:
             if not self.totals[title]:
                 self.json.write(f",\n{json.dumps(title)}: []")
         self.json.write("\n}\n")
@@ -1329,60 +1363,44 @@ def write_fields(report, objects):
 
 
 def write_compare(report, pairs):
-    for pair in pairs:
-        a, b = pair["first"], pair["second"]
+    for first, second in pairs:
+        pair = compare(first, second)
         report.write("Compare", [
-            a.group, a.name, a.repo, b.name, b.repo, pair["reason"], pair["overlap"],
-            len(pair["shared"]), ", ".join(pair["shared"]), ", ".join(pair["only_first"]),
+            first.name, first.repo, second.name, second.repo, len(pair["shared"]),
+            round(pair["overlap"], 4),
+            ", ".join(pair["shared"]), ", ".join(pair["only_first"]),
             ", ".join(pair["only_second"]), "; ".join(pair["conflicts"]),
-            ", ".join(pair["from_parent"]), a.location, b.location],
-            GROUP_FILLS[a.group % 2], {13: a.link, 14: b.link}, percent=6)
+            ", ".join(pair["from_parent"]), first.location, second.location],
+            None, {11: first.link, 12: second.link}, percent=5)
 
 
 def write_scan_log(report, results, problems):
+    """The scan log is only in the JSON file. Problems are also shown on screen."""
     for entry, reason in problems:
-        report.write("Scan log", [entry, "Failed", "", 0, 0, 0, 0, 0, 0, 0, 0, reason])
+        report.write_json("Scan log", {"Project/Repo": entry, "Status": "Failed", "Detail": reason})
     for result in results:
         stats = result["stats"]
-        broken, unread = stats.get("syntax_errors", []), stats.get("unreadable", [])
-        detail = [result["detail"]] if result["detail"] else []
-        for label, paths in (("Syntax errors", broken), ("Not read", unread)):
-            if paths:
-                more = f" and {len(paths) - 20} more (all in the JSON)" if len(paths) > 20 else ""
-                detail.append(f"{label}: {', '.join(paths[:20])}{more}")
-        report.write("Scan log", [
-            result["repo"], result["status"], result["commit"], stats.get("java_files", 0),
-            stats.get("scanned", 0), stats.get("tests_skipped", 0), stats.get("generated_skipped", 0),
-            stats.get("objects", 0), len(broken), len(unread), result["seconds"], ". ".join(detail)],
-            extra={"Syntax error files": broken, "Unread files": unread})
+        report.write_json("Scan log", {
+            "Project/Repo": result["repo"], "Status": result["status"], "Detail": result["detail"],
+            "Commit": result["commit"], "Java files": stats.get("java_files", 0),
+            "Scanned": stats.get("scanned", 0), "Tests skipped": stats.get("tests_skipped", 0),
+            "Generated skipped": stats.get("generated_skipped", 0),
+            "Data objects": stats.get("objects", 0), "Seconds": result["seconds"],
+            "Syntax error files": stats.get("syntax_errors", []),
+            "Unread files": stats.get("unreadable", [])})
 
 
-def write_about(report):
-    rows = [
-        ("Created", f"{datetime.now():%Y-%m-%d %H:%M}"),
-        ("Scanned", f"{BITBUCKET_URL}, branch {BRANCH}: {', '.join(PROJECTS)}"),
-        ("Data object rules", f"Classes and records with @{', @'.join(DATA_ANNOTATIONS)}; names ending in "
-         f"{', '.join(DATA_NAME_ENDINGS)}; Java records: {INCLUDE_RECORDS}; classes with only fields and "
-         f"getters/setters: {INCLUDE_FIELD_AND_ACCESSOR_CLASSES}. The Matched rule column shows which applied."),
-        ("-", "The source of this class was not found in the scanned code, for example because it comes from "
-         "an external JAR. The location shows where it is used. Listed only when the name matches the naming "
-         f"rule and it is not known to come from {', '.join(IGNORED_LIBRARY_PACKAGES)}."),
-        ("Group", "Objects with the same name or similar fields, directly or through another object in the "
-         "group. The Compare sheet shows each direct match. Nothing is suggested or changed."),
-        ("Overlap", f"Shared field names divided by all field names of both objects. Flagged from "
-         f"{SIMILARITY_PERCENT}% with at least {MIN_SHARED_FIELDS} shared fields. Inherited fields count. Fields "
-         "both objects inherit from the same parent class are left out and shown in From same parent."),
-        ("Used in functions", "Number of methods and constructors that name the object. Used elsewhere counts "
-         "fields and class declarations."),
-        ("Usage limits", "Usage is recorded where the code names the type. A chained call such as "
-         "service.find().getName(), a variable declared with var, and use by reflection do not name it."),
-        ("Unclear uses", "Several repositories define a class with the same full name and the code does not "
-         "show which one is meant, so the use is not counted for any of them."),
-        ("Object names", "A nested class is shown as Outer.Inner, and only matches the same Outer.Inner by name."),
-        ("Skipped code", f"Tests: {SKIP_TESTS}. Generated code: {SKIP_GENERATED}. Counts are in the Scan log."),
-    ]
-    for row in rows:
-        report.write("About", row)
+def show_problems(results, problems):
+    failed = [*problems, *((r["repo"], r["detail"]) for r in results if r["status"] != "Scanned")]
+    if failed:
+        log(f"WARNING: {len(failed)} could not be scanned, so their objects are missing:")
+        for name, reason in failed:
+            log(f"  {name}: {reason}")
+    for result in results:
+        count = len(result["stats"].get("syntax_errors", [])) + len(result["stats"].get("unreadable", []))
+        if count:
+            log(f"WARNING: {result['repo']}: {count} Java files could not be fully read, "
+                "listed under Scan log in the JSON file")
 
 
 # =============================================================================
@@ -1399,6 +1417,8 @@ def check_configuration():
         problems.append("PROJECTS is empty")
     if not isinstance(PARALLEL_REPOS, int) or PARALLEL_REPOS < 1:
         problems.append("PARALLEL_REPOS must be 1 or more")
+    if COMPARE_MORE_THAN_FIELDS < 0 or MAX_COMPARE_ROWS < 1:
+        problems.append("COMPARE_MORE_THAN_FIELDS must be 0 or more, MAX_COMPARE_ROWS 1 or more")
     if not 1 <= SIMILARITY_PERCENT <= 100:
         problems.append("SIMILARITY_PERCENT must be from 1 to 100")
     if not OUTPUT_FILE.lower().endswith(".xlsx"):
@@ -1469,21 +1489,22 @@ def main():
             for r in results)
         write_objects(report, objects, missing)
         write_fields(report, objects)
-        write_compare(report, pairs)
+        compared, left_out = pairs_to_compare(objects)
+        write_compare(report, compared)
         for finding, item, detail in find_facts(objects, pairs, linker, incomplete):
             report.write("Findings", [finding, item.name, item.repo, item.group, detail, item.location],
                          None, {5: item.link})
         write_scan_log(report, results, problems)
-        write_about(report)
         saved = report.save(output)
     finally:
         delete_folder(run_folder)
 
-    failed = [r for r in results if r["status"] != "Scanned"]
     log(f"{len(objects)} data objects, {len(missing)} more without source, "
-        f"{len({o.group for o in objects if o.group})} groups of similar objects")
-    if failed or problems:
-        log(f"{len(failed) + len(problems)} entries failed, see the Scan log sheet")
+        f"{len({o.group for o in objects if o.group})} highlighted groups, "
+        f"{len(compared)} pairs in Compare")
+    if left_out:
+        log(f"WARNING: Compare leaves out {left_out} more pairs because of MAX_COMPARE_ROWS")
+    show_problems(results, problems)
     log(f"Excel: {saved}")
     log(f"JSON:  {json_path}")
 

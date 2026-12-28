@@ -44,6 +44,8 @@ TEST_SETTINGS = {
     "DATA_NAME_ENDINGS": ["DTO", "Dto", "VO", "Vo", "Request", "Response", "Model"],
     "INCLUDE_RECORDS": True,
     "INCLUDE_FIELD_AND_ACCESSOR_CLASSES": True,
+    "COMPARE_MORE_THAN_FIELDS": 5,
+    "MAX_COMPARE_ROWS": 1000,
     "SIMILARITY_PERCENT": 70,
     "MIN_SHARED_FIELDS": 3,
     "LARGE_OBJECT_FIELDS": 8,
@@ -164,6 +166,11 @@ REPOSITORIES = {
                 @OneToMany(targetEntity = Order.class) java.util.List<Order> orders;
                 public boolean isVip() { return true; }
             }""",
+        # Shares 6 fields with Customer and 5 with Five, which has the same 5 and no more.
+        "src/main/java/com/x/crm/Six.java":
+            "package com.x.crm; class SixVo { Long f1; String f2, f3, f4, f5, f6, g1, g2, g3, g4, g5; }",
+        "src/main/java/com/x/crm/Five.java":
+            "package com.x.crm; class FiveVo { String f1, f2, f3, f4, f5, h1, h2, h3; }",
         "src/main/java/com/x/crm/Order.java":
             "package com.x.crm; @jakarta.persistence.Entity public class Order { Long id; }",
         "src/main/java/com/x/crm/Use.java": """
@@ -377,7 +384,8 @@ class FindingObjects(AnalyzerTest):
             ("Plain.Inner", "PAY/billing"), ("PayRequest", "PAY/billing"),
             ("PayRequest.LineVo", "PAY/billing"), ("BillService.LocalPair", "PAY/billing"),
             ("SharedDto", "PAY/dup1"), ("SharedDto", "PAY/dup2"), ("CustomerDto", "CRM/core"),
-            ("Customer", "CRM/core"), ("Order", "CRM/core"), ("AddressDto", "-")]))
+            ("Customer", "CRM/core"), ("Order", "CRM/core"), ("SixVo", "CRM/core"),
+            ("FiveVo", "CRM/core"), ("AddressDto", "-")]))
 
     def test_matched_rules(self):
         self.assertEqual(self.one("Objects", Object="Order")["Matched rule"],
@@ -476,20 +484,19 @@ class FindingUsage(AnalyzerTest):
 
 
 class ComparingObjects(AnalyzerTest):
-    def test_exactly_the_expected_pairs_are_flagged(self):
-        # RedDto and BlueDto share fields only through BaseDto, so they are not flagged.
-        self.assertEqual(sorted((row["Object A"], row["Repo A"], row["Object B"], row["Repo B"],
-                                 row["Why flagged"]) for row in result["Compare"]), [
-            ("CustomerDto", "CRM/core", "CustomerDto", "PAY/billing", "Same name"),
-            ("SharedDto", "PAY/dup1", "SharedDto", "PAY/dup2", "Same name + Similar fields")])
+    def test_compare_lists_every_pair_that_shares_more_than_5_fields(self):
+        # Not listed: 5 shared fields (FiveVo), the same name with 5 shared fields (CustomerDto)
+        # or 3 (SharedDto), and fields shared only through the same parent class.
+        self.assertEqual([(row["Object A"], row["Repo A"], row["Object B"], row["Repo B"], row["Shared fields"])
+                          for row in result["Compare"]], [("Customer", "CRM/core", "SixVo", "CRM/core", 6)])
 
     def test_compare_details(self):
-        row = self.one("Compare", Object_A="CustomerDto")
-        self.assertEqual(row["Shared field names"], "createdBy, email, id, name, phone")
-        self.assertEqual(row["Only in A"], "taxId")
-        self.assertEqual(row["Only in B"], "neverUsed, tags, updatedBy")
-        self.assertEqual(row["Type conflicts"], "id: String vs Long")
-        self.assertAlmostEqual(row["Overlap"], 5 / 9)
+        row = self.one("Compare", Object_A="Customer")
+        self.assertEqual(row["Shared field names"], "f1, f2, f3, f4, f5, f6")
+        self.assertEqual(row["Only in A"], "id, orders")
+        self.assertEqual(row["Only in B"], "g1, g2, g3, g4, g5")
+        self.assertEqual(row["Type conflicts"], "f1: String vs Long")
+        self.assertAlmostEqual(row["Overlap"], 6 / 13, places=4)
 
     def test_groups(self):
         groups = {}
@@ -502,14 +509,27 @@ class ComparingObjects(AnalyzerTest):
 
     def test_fast_pair_search_finds_the_same_as_comparing_everything(self):
         names = "abcdefgh"
-        objects = [type("Item", (), {"fields": dict.fromkeys(
-            n for bit, n in enumerate(names) if number >> bit & 1)})() for number in range(1, 256)]
-        found = set(analyzer.candidate_pairs(objects, 0.7))
+        objects = [type("Item", (), {"fields": {
+            n: (None, number, "") for bit, n in enumerate(names) if number >> bit & 1}})()
+            for number in range(1, 256)]
+        similar = set(analyzer.candidate_pairs(objects, analyzer.similar_enough))
+        expected = set()
         for i, a in enumerate(objects):
             for j in range(i + 1, len(objects)):
                 x, y = a.fields.keys(), objects[j].fields.keys()
                 if len(x & y) >= 3 and len(x & y) / len(x | y) >= 0.7:
-                    self.assertIn((i, j), found)
+                    self.assertIn((i, j), similar)
+                if len(x & y) > 5:
+                    expected.add((i, j))
+        place = {id(item): i for i, item in enumerate(objects)}
+        pairs, left_out = analyzer.pairs_to_compare(objects)
+        self.assertEqual({(place[id(a)], place[id(b)]) for a, b in pairs}, expected)
+        self.assertEqual((len(pairs), left_out), (len(expected), 0))
+        self.addCleanup(setattr, analyzer, "MAX_COMPARE_ROWS", analyzer.MAX_COMPARE_ROWS)
+        analyzer.MAX_COMPARE_ROWS = 10
+        pairs, left_out = analyzer.pairs_to_compare(objects)
+        self.assertEqual((len(pairs), left_out), (10, len(expected) - 10))
+        self.assertTrue(all(len(a.fields.keys() & b.fields.keys()) == 7 for a, b in pairs[:8]))
 
 
 class Findings(AnalyzerTest):
@@ -522,9 +542,11 @@ class Findings(AnalyzerTest):
                          {("CustomerDto", "PAY/billing"), ("CustomerDto", "CRM/core")})
         self.assertEqual(self.found("No usage found"), {
             ("Money", "PAY/billing"), ("Plain", "PAY/billing"), ("Customer", "CRM/core"),
-            ("RedDto", "PAY/common"), ("BlueDto", "PAY/common")})
+            ("RedDto", "PAY/common"), ("BlueDto", "PAY/common"), ("SixVo", "CRM/core"),
+            ("FiveVo", "CRM/core")})
         self.assertEqual(self.found("Large object"),
-                         {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing")})
+                         {("Customer", "CRM/core"), ("CustomerDto", "PAY/billing"),
+                          ("SixVo", "CRM/core"), ("FiveVo", "CRM/core")})
 
     def test_unused_fields(self):
         details = [row["Detail"].split(":")[0] for row in rows(
@@ -541,6 +563,12 @@ class RunningTheQueue(AnalyzerTest):
             "CRM/nomaster": "Failed", "MISSING": "Failed"})
         self.assertIn("master not found", self.one("Scan log", "CRM/nomaster")["Detail"])
         self.assertIn("404", self.one("Scan log", "MISSING")["Detail"])
+
+    def test_problems_are_shown_on_screen(self):
+        self.assertIn("WARNING: 2 could not be scanned", console)
+        self.assertRegex(console, r"CRM/nomaster: .*master not found")
+        self.assertRegex(console, r"MISSING: .*404")
+        self.assertIn("PAY/billing: 1 Java files could not be fully read", console)
 
     def test_syntax_errors_are_reported(self):
         self.assertEqual(self.one("Scan log", "PAY/billing")["Syntax error files"],
@@ -578,6 +606,30 @@ class RunningTheQueue(AnalyzerTest):
             analyzer.check_configuration()
 
 
+class StartingUp(AnalyzerTest):
+    def start_with_package(self, code):
+        """Start the analyzer with a stand-in for the tree_sitter package."""
+        with tempfile.TemporaryDirectory() as place:
+            (Path(place) / "tree_sitter").mkdir()
+            (Path(place) / "tree_sitter" / "__init__.py").write_text(code)
+            done = subprocess.run([sys.executable, str(folder / "script" / "object_analyzer.py")],
+                                  env=dict(os.environ, PYTHONPATH=place), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertRegex(done.stderr, r'"\S.*" -m pip install')
+        return done.stderr
+
+    def test_package_without_its_compiled_part_is_explained(self):
+        message = self.start_with_package("from ._binding import Language, Parser")
+        self.assertIn("No module named 'tree_sitter._binding'", message)
+        self.assertIn("compiled part does not work", message)
+
+    def test_compiled_part_that_fails_to_load_shows_the_reason(self):
+        message = self.start_with_package("raise ImportError('DLL load failed', name='tree_sitter._binding')")
+        self.assertIn("DLL load failed", message)
+        self.assertIn("compiled part does not work", message)
+
+
 class WritingExcel(AnalyzerTest):
     @classmethod
     def setUpClass(cls):
@@ -585,7 +637,7 @@ class WritingExcel(AnalyzerTest):
         cls.book = load_workbook(folder / "out" / "result.xlsx")
 
     def test_excel_has_the_same_rows_as_the_json(self):
-        self.assertEqual(self.book.sheetnames, list(analyzer.SHEETS))
+        self.assertEqual(self.book.sheetnames, ["Objects", "Fields", "Usage", "Compare", "Findings"])
         for sheet in self.book:
             header, *body = sheet.iter_rows(values_only=True)
             expected = [[row[name] for name in header] for row in result[sheet.title]]
